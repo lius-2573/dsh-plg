@@ -23,19 +23,18 @@ import {
   type SpaceCommandSpec,
 } from './core/index.js'
 import type { DomainOptions } from './domain.js'
-import * as mcp from './domains/mcp/index.js'
 import * as model from './domains/model/index.js'
-import * as plugin from './domains/plugin/index.js'
-import * as skill from './domains/skill/index.js'
 import { createGate } from './gate.js'
 import { DOMAIN_IDS, type DomainId } from './settings.js'
-import { summarize } from './summary.js'
+import { MOUNTED_DOMAIN_IDS, summarize } from './summary.js'
 
 /** 插件名，同时是 bundle patch 的 entry id。 */
 export const name = 'space-pack'
 
-/** 四个域硬依赖的并集：缺一个，对应的域自己降级，不拖垮整包装配。 */
-export const inject = ['skills', 'agents', 'tools', 'loader'] as const
+/** 当前仅挂载 model 域所需的硬依赖。 */
+export const inject = ['agents', 'tools'] as const
+
+const MOUNTED_DOMAINS: ReadonlySet<DomainId> = new Set(MOUNTED_DOMAIN_IDS)
 
 /** 只属于本包的入口：域开关。宿主按完整 pathname 匹配，`/api` 前缀不能省。 */
 const ROUTES = {
@@ -66,19 +65,11 @@ export function apply(ctx: unknown): void {
   const gate = createGate()
   for (const warning of gate.warnings()) context.logger.warn(`${name}: ${warning}`)
 
-  const enabled = (id: DomainId) => (): boolean => gate.enabled(id)
-  const options: Record<DomainId, DomainOptions> = {
-    model: { enabled: enabled('model') },
-    skill: { enabled: enabled('skill') },
-    mcp: { enabled: enabled('mcp') },
-    plugin: { enabled: enabled('plugin') },
-  }
+  const domainEnabled = (id: DomainId): boolean => MOUNTED_DOMAINS.has(id) && gate.enabled(id)
+  const modelOptions: DomainOptions = { enabled: () => domainEnabled('model') }
 
   const handles: DomainHandle[] = [
-    model.apply(context, options.model),
-    skill.apply(context, options.skill),
-    mcp.apply(context, options.mcp),
-    plugin.apply(context, options.plugin),
+    model.apply(context, modelOptions),
   ]
 
   /** 开关变了之后按同样的顺序重新落地。一个域失败不影响其余。 */
@@ -104,7 +95,7 @@ export function apply(ctx: unknown): void {
     description: '按域绑定工作区 pack',
     hint: '<域> <pack 名>',
     domains: handles.map((handle) => handle.bind),
-    enabled: (id: BindDomainId) => gate.enabled(id),
+    enabled: (id: BindDomainId) => domainEnabled(id),
     trees,
   }
 
@@ -158,7 +149,7 @@ export function apply(ctx: unknown): void {
           if (resolved === null) {
             return { ok: false, error: { code: 'unknown-session', message: '未知会话：' + sessionId } } satisfies Envelope<unknown>
           }
-          const domains = await summarize(resolved.cwd, (id) => gate.enabled(id))
+          const domains = await summarize(resolved.cwd, domainEnabled)
           return { ok: true, value: { domains, settings: gate.settings() } } satisfies Envelope<unknown>
         },
         apply: async (body) => {
@@ -185,5 +176,5 @@ export function apply(ctx: unknown): void {
     context.effect(() => dispose)
   })
 
-  context.logger.info(`${name}: applied（四域 + 域开关）`)
+  context.logger.info(`${name}: applied（model 域 + 域开关）`)
 }

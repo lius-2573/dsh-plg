@@ -438,18 +438,18 @@ for (const dir of dirs) {
   // 少了它，插件装得好好的、服务端路由全通，设置页与 chip 却一个都不出现——
   // 而且没有任何一层会报错。2026-12-03 就是这么漏的：合并包 B1 阶段刻意不写
   // `dsh.client`（当时产物还不存在），B2 生成产物后忘了补回。
+  const pkgManifest = JSON.parse(readFileSync(join(packagesDir, dir.name, 'package.json'), 'utf8'))
   {
-    const manifest = JSON.parse(readFileSync(join(packagesDir, dir.name, 'package.json'), 'utf8'))
-    const client = manifest?.dsh?.client
+    const client = pkgManifest?.dsh?.client
     const ok = client !== undefined && client.platform === 'web' && Array.isArray(client.inject) && client.inject.length > 0
     if (!ok) {
       failures += 1
       console.error(label + ': manifest 缺 dsh.client（platform=web + inject）—— web boot 不会加载这个客户端，设置页与 chip 都不出现')
     }
   }
-  // Space Pack 形态：一个产物里四份业务面。纪律按域分别查——共享层会被每份各算一遍，
-  // 混在一起查则 S 键集合会取到第一个域的 S_EXTRA，另外三个域的键全被判成未定义。
-  const domainDirs = await readdir(join(clientDir, 'domains')).catch(() => null)
+  // Space Pack 形态：按 manifest.dsh.spaceDomains（缺省为 client/domains 全部子目录）逐域检查纪律。
+  const configuredDomains = Array.isArray(pkgManifest?.dsh?.spaceDomains) ? [...pkgManifest.dsh.spaceDomains] : null
+  const domainDirs = configuredDomains ?? await readdir(join(clientDir, 'domains')).catch(() => null)
   if (domainDirs !== null) {
     checked += 1
     try {

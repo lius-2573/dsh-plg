@@ -3,6 +3,8 @@ node_modules/
 
 # Build output
 lib/
+!packages/dsh-space-pack/lib/
+!packages/dsh-space-pack/lib/**
 
 # Temp / sandbox pnpm store
 .tmp/

@@ -95,56 +95,25 @@ test('chip 文案：域开关关掉、绑在 default 上同样不出现', () => 
   assert.equal(spaceLabelOf(domains, new Set()), 'Space Pack', '两种情形都该整段省略')
 })
 
-test('chip 文案：全部不出现时退化回产品名', () => {
+test('仅挂载 model 域时 CHIP_SWITCH_DOMAINS 为空且不会误把入口判为全关', async () => {
+  const shell = loadClient(CLIENT).__internals.shell
+  assert.equal(shell.CHIP_SWITCH_DOMAINS.length, 0)
+  assert.equal(shell.allChipSwitchesOff(), false, '空数组的 every 不能把 chip 误藏掉')
+  assert.equal((await shell.readChipMuted()).size, 0)
+})
+
+test('chip 文案：model 绑在非 default 上显示模型 pack 名，default 或关闭时退回 Space Pack', () => {
   const { spaceLabelOf } = loadClient(CLIENT).__internals.shell
-  const domains = threeDomains()
-  assert.equal(spaceLabelOf(domains, new Set(['skill', 'mcp', 'plugin'])), 'Space Pack')
-  // 有开关的域只有三个：model 不在 `CHIP_SWITCH_DOMAINS` 里，它只受域开关控制。
-  // 比字符串而不是 deepEqual：数组来自 vm 沙箱，原型与测试进程的不是同一个，
-  // `deepStrictEqual` 会以「structure same but not reference-equal」失败。
-  assert.equal(loadClient(CLIENT).__internals.shell.CHIP_SWITCH_DOMAINS.join(','), 'skill,mcp,plugin')
-})
-
-/** 一个按 URL 给不同信封的 fetch 桩。 */
-function envelopeFetch(byDomain) {
-  return (url) => {
-    const id = String(url).split('/api/')[1]?.split('-pack/')[0] ?? ''
-    const body = byDomain[id] ?? { ok: true, value: {} }
-    return Promise.resolve({ status: 200, json: () => Promise.resolve(body) })
-  }
-}
-
-test('readChipMuted：showChip=false 的域进集合，其余不进', async () => {
-  const { readChipMuted } = loadClient(CLIENT, {
-    fetch: envelopeFetch({
-      skill: { ok: true, value: { ui: { showChip: false } } },
-      mcp: { ok: true, value: { ui: { showChip: true } } },
-      plugin: { ok: true, value: { ui: {} } },
-    }),
-  }).__internals.shell
-
-  // plugin 的 `ui` 里没有 showChip 字段（缺省为开），不能算成关闭。
-  assert.equal([...await readChipMuted()].join(','), 'skill')
-})
-
-test('readChipMuted：读失败（ok:false）时按「开着」处理', async () => {
-  // 三个域都返回失败信封：`spacePost` 该抛，这里被逐域 catch 住。
-  // 一次读失败就把入口藏掉，比多显示一段文案糟得多。
-  const { readChipMuted } = loadClient(CLIENT, {
-    fetch: envelopeFetch({
-      skill: { ok: false, error: { code: 'internal', message: '炸了' } },
-      mcp: { ok: false, error: { code: 'internal', message: '炸了' } },
-      plugin: { ok: false, error: { code: 'internal', message: '炸了' } },
-    }),
-  }).__internals.shell
-
-  assert.equal((await readChipMuted()).size, 0)
-})
-
-test('readChipMuted：网络异常同样按「开着」处理', async () => {
-  const { readChipMuted } = loadClient(CLIENT, {
-    fetch: () => Promise.reject(new Error('network down')),
-  }).__internals.shell
-
-  assert.equal((await readChipMuted()).size, 0)
+  assert.equal(
+    spaceLabelOf([{ id: 'model', enabled: true, packId: 'p1', packName: '主力路由' }], new Set()),
+    '🅼 主力路由',
+  )
+  assert.equal(
+    spaceLabelOf([{ id: 'model', enabled: true, packId: 'default', packName: '默认' }], new Set()),
+    'Space Pack',
+  )
+  assert.equal(
+    spaceLabelOf([{ id: 'model', enabled: false, packId: 'p1', packName: '主力路由' }], new Set()),
+    'Space Pack',
+  )
 })

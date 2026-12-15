@@ -73,25 +73,39 @@
 
 
     function createHost(ctx) {
-      // remote 在文件末尾的 inject 里声明了：想用某个服务必须声明它。从 inject 里
-      // 去掉只会让面板静默变空（模型目录读不到 → 所有下拉为空），不是优雅降级。
-      //
-      // 取用仍要兜底：ctx.get 在服务不存在时**抛错**，不返回 undefined；少了这个 try，
-      // 这一行会让整个 client 模块加载失败，进而把 web boot 判成 entry failed、
-      // 桌面端起不来。
-      let remote = null
+      // DSH 0.3.x 将模型目录拆到独立的 remote.models（remote.models.catalog()），
+      // remote.session 仍用于 session.list({})；两处服务均需声明 inject 并做 ctx.get 兜底。
+      let rawRemote = null
       try {
-        remote = (ctx && ctx.remote) || null
+        rawRemote = (ctx && ctx.remote) || null
       } catch {
-        remote = null
+        rawRemote = null
       }
-      // 退一步再取一次：某些作用域只挂了子命名空间本身，没有外层 remote。
-      if (remote === null || !remote.session) {
+      let session = rawRemote && rawRemote.session ? rawRemote.session : undefined
+      let models = rawRemote && rawRemote.models ? rawRemote.models : undefined
+      if (!session && ctx && typeof ctx.get === 'function') {
         try {
-          const session = typeof ctx.get === 'function' ? ctx.get('remote.session') : undefined
-          if (session) remote = { session: session }
+          session = ctx.get('remote.session')
         } catch {
-          // 取不到就保持 null，面板会显示「没有模型目录」而不是崩。
+          // 取不到就保持 undefined，工作区列表按空降级。
+        }
+      }
+      if (!models && ctx && typeof ctx.get === 'function') {
+        try {
+          models = ctx.get('remote.models')
+        } catch {
+          // 0.2.x 没有独立 remote.models 服务，回退到 session.modelCatalog。
+        }
+      }
+      let remote = rawRemote
+      if (rawRemote === null || (session && !rawRemote.session) || (models && !rawRemote.models)) {
+        if (rawRemote !== null || session || models) {
+          remote = {
+            ...(rawRemote || {}),
+            ...(session ? { session: session } : {}),
+            ...(models ? { models: models } : {}),
+            ...(rawRemote && typeof rawRemote.$on === 'function' ? { $on: rawRemote.$on.bind(rawRemote) } : {}),
+          }
         }
       }
       const host = { ctx: ctx, remote: remote }

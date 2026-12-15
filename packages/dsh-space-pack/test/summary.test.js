@@ -5,20 +5,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { summarize } from '../lib/summary.js'
 
-test('四个域按 模型 > 技能 > MCP > 插件 的顺序返回摘要', async () => {
+test('仅汇总已挂载的 model 域', async () => {
   const home = await mkdtemp(join(tmpdir(), 'space-summary-'))
   process.env['DSH_HOME'] = home
   const cwd = join(home, 'no-such-workspace')
-  const rows = await summarize(cwd, (id) => id !== 'mcp')
+  const rows = await summarize(cwd, (id) => id === 'model')
 
   assert.deepEqual(
     rows.map((row) => row.id),
-    ['model', 'skill', 'mcp', 'plugin'],
+    ['model'],
   )
-  // 启用状态原样透传，摘要不重新排序。
   assert.deepEqual(
     rows.map((row) => row.enabled),
-    [true, true, false, true],
+    [true],
   )
   for (const row of rows) {
     assert.equal(row.binding, null)
@@ -27,13 +26,11 @@ test('四个域按 模型 > 技能 > MCP > 插件 的顺序返回摘要', async 
   }
 })
 
-test('一个域读盘失败只让那一行降级', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'space-summary-bad-'))
+test('域关闭时 enabled=false 原样透传', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'space-summary-off-'))
   process.env['DSH_HOME'] = home
-  const rows = await summarize(join(home, 'ws'), () => true)
-  assert.equal(rows.length, 4)
-  assert.deepEqual(
-    rows.map((row) => row.id),
-    ['model', 'skill', 'mcp', 'plugin'],
-  )
+  const rows = await summarize(join(home, 'ws'), () => false)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0]?.id, 'model')
+  assert.equal(rows[0]?.enabled, false)
 })

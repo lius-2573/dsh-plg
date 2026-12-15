@@ -1,5 +1,7 @@
 # @dreanzy/dsh-space-pack
 
+> **Fork 说明（`lius-2573/dsh-plg` · `0.3.0-model.1`）**：本分支面向 **DSH `0.3.x`** 做了兼容适配（迁移前端模型目录到 `remote.models.catalog()` 与 `remote.$on` 事件，更新宿主引擎与依赖范围，并预编译 `lib/` 与 `client/client.js` 入库以便直接通过 Git 子目录或 tarball 免脚本安装），且**仅挂载 `model` 域**（不加载 `skill` / `mcp` / `plugin` 三域，移除 `@modelcontextprotocol/sdk` 与 `zod` 运行时依赖）。原有 `$DSH_HOME/packs/model/` 配置路径与包名保持不变。
+
 把**模型、技能、MCP、插件**四个域的 pack 策略装进一个插件：一个设置页分区、一枚输入栏 chip、一条绑定命令（`/sp`）。
 
 合并前它们是四个独立的包（`@dreanzy/dsh-model-pack` / `@dreanzy/dsh-skill-pack` / `@dreanzy/dsh-mcp-pack` / `@dreanzy/dsh-plugin-pack`）。四个包做的是同一件事的四个切面——按工作区把某个领域的可见性交给一张具名策略表。装齐之后设置页侧栏有四行、输入栏有四枚 chip，于是合成一个。决定与取舍见仓库的 [ADR-0023](../../docs/adr/0023-merge-four-packs-into-space-pack.md)。

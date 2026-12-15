@@ -1,27 +1,24 @@
 {
   "name": "@dreanzy/dsh-space-pack",
-  "version": "0.2.1",
-  "description": "把模型、技能、MCP、插件四个域的 pack 策略装进一个插件：一个设置页、一枚 chip、一条 /sp 绑定命令。",
+  "version": "0.3.0-model.1",
+  "description": "Space Pack（DSH 0.3.x 适配版，仅挂载 model 域）：一个设置页、一枚 chip、一条 /sp 绑定命令。",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "pack",
     "workspace",
-    "model-routing",
-    "skill",
-    "mcp",
-    "plugin"
+    "model-routing"
   ],
   "license": "MIT",
   "author": "dreanzy <dreanzy@outlook.com>",
-  "homepage": "https://github.com/dreanzy/dsh-plg/tree/main/packages/dsh-space-pack#readme",
+  "homepage": "https://github.com/lius-2573/dsh-plg/tree/main/packages/dsh-space-pack#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dreanzy/dsh-plg.git",
+    "url": "git+https://github.com/lius-2573/dsh-plg.git",
     "directory": "packages/dsh-space-pack"
   },
   "bugs": {
-    "url": "https://github.com/dreanzy/dsh-plg/issues"
+    "url": "https://github.com/lius-2573/dsh-plg/issues"
   },
   "publishConfig": {
     "access": "public"
@@ -46,35 +43,38 @@
   "sideEffects": false,
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "dsh": {
+    "spaceDomains": [
+      "model"
+    ],
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-locale"
       ]
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node ../../scripts/build-client.mjs dsh-space-pack",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build:client": "node ../../scripts/build-client.mjs dsh-space-pack",
-    "test": "tsc -p tsconfig.json && node ../../scripts/build-client.mjs dsh-space-pack && node --test --test-isolation=none test/settings.test.js && node --test --test-isolation=none test/gate.test.js && node --test --test-isolation=none test/summary.test.js && node --test --test-isolation=none test/shell.test.js && node --test --test-isolation=none test/core/ && node --test --test-isolation=none test/domains/model/ && node --test --test-isolation=none test/domains/skill/ && node --test --test-isolation=none test/domains/mcp/ && node --test --test-isolation=none test/domains/plugin/",
-    "prepare": "tsc -p tsconfig.json",
-    "prepublishOnly": "tsc -p tsconfig.json && node --test --test-isolation=none test/"
+    "test": "tsc -p tsconfig.json && node ../../scripts/build-client.mjs dsh-space-pack && node --test --test-isolation=none test/settings.test.js test/gate.test.js test/summary.test.js test/shell.test.js test/core/*.test.js test/domains/model/*.test.js",
+    "prepublishOnly": "pnpm run test"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-atomic-write": "^0.2.0-rc.2 || ^0.2.1-0 || ^0.2.2-rc.0",
-    "@deepseek-ai/dsh-home-paths": "^0.2.0-rc.2 || ^0.2.1-0 || ^0.2.2-rc.0",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "zod": "^4.6.7"
+    "@deepseek-ai/dsh-atomic-write": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

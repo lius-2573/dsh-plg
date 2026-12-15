@@ -16,5 +16,10 @@
   },
   "include": [
     "src"
+  ],
+  "exclude": [
+    "src/domains/mcp",
+    "src/domains/skill",
+    "src/domains/plugin"
   ]
 }

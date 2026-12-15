@@ -5,11 +5,11 @@
  * 也不写盘。四域各自读自己的策略文件；一个域读失败只让那一行降级，不连坐。
  */
 
-import { loadState as loadMcp } from './domains/mcp/store.js'
 import { loadState as loadModel, resolve as resolveModel } from './domains/model/policy.js'
-import { loadState as loadPlugin } from './domains/plugin/store.js'
-import { loadState as loadSkill } from './domains/skill/store.js'
-import { DOMAIN_IDS, type DomainId } from './settings.js'
+import type { DomainId } from './settings.js'
+
+/** 当前装配版启用的已挂载域清单。 */
+export const MOUNTED_DOMAIN_IDS = ['model'] as const satisfies readonly DomainId[]
 
 export interface DomainSummary {
   readonly id: DomainId
@@ -31,25 +31,15 @@ async function rowOf(id: DomainId, cwd: string): Promise<Row> {
     const resolved = resolveModel(state, cwd)
     return { binding: state.binding, packId: resolved.id, packName: resolved.pack.name }
   }
-  if (id === 'skill') {
-    const state = await loadSkill(cwd)
-    return { binding: state.binding, packId: state.packId, packName: state.pack?.name ?? '默认' }
-  }
-  if (id === 'mcp') {
-    const state = await loadMcp(cwd)
-    return { binding: state.binding, packId: state.packId, packName: state.pack?.name ?? '默认' }
-  }
-  const state = await loadPlugin(cwd)
-  return { binding: state.binding, packId: state.packId, packName: state.pack?.name ?? '默认' }
+  return { binding: null, packId: 'default', packName: '默认' }
 }
 
 /**
- * 汇总四域。顺序固定为 模型 > 技能 > MCP > 插件，与术语表里的 tab 顺序一致；
- * 「启用优先」的排序留给界面，摘要不做二次编排。
+ * 汇总已挂载域（当前仅 model 域）。
  */
 export async function summarize(cwd: string, enabled: (id: DomainId) => boolean): Promise<DomainSummary[]> {
   const rows: DomainSummary[] = []
-  for (const id of DOMAIN_IDS) {
+  for (const id of MOUNTED_DOMAIN_IDS) {
     const on = enabled(id)
     try {
       rows.push({ id, enabled: on, ...(await rowOf(id, cwd)) })

@@ -209,14 +209,13 @@
     /** chip 渲染时把会话 id 记下来：弹层挂在另一棵 DOM 上，拿不到 chip 的 props。 */
     let spaceSessionId = ''
 
-    /** 有「在输入框右侧显示入口」开关的域。model 没有这个开关，只受域开关控制。 */
-    const CHIP_SWITCH_DOMAINS = ['skill', 'mcp', 'plugin']
+    /** 有「在输入框右侧显示入口」开关的已挂载域。当前仅挂载 model，model 只受域开关控制。 */
+    const CHIP_SWITCH_DOMAINS = []
 
     /**
      * 哪些域的这个开关被关掉了（`ui.showChip === false`）。
      *
-     * 三个开关**各管各的**：关掉一个，chip 文案里就少它那一段，不牵连另外两个。
-     * 三个都关掉才隐藏 chip——那时没有域还想要入口了。
+     * 没有带独立 chip 开关的已挂载域时恒为 false，不能让空数组的 `.every()` 把入口误藏掉。
      */
     let spaceChipMuted = new Set()
     const spaceChipMutedListeners = new Set()
@@ -228,7 +227,7 @@
       return spaceChipMuted
     }
     function allChipSwitchesOff() {
-      return CHIP_SWITCH_DOMAINS.every((id) => spaceChipMuted.has(id))
+      return CHIP_SWITCH_DOMAINS.length > 0 && CHIP_SWITCH_DOMAINS.every((id) => spaceChipMuted.has(id))
     }
     function setSpaceChipMuted(next) {
       const same = next.size === spaceChipMuted.size && [...next].every((id) => spaceChipMuted.has(id))
@@ -317,7 +316,7 @@
 
       const label = domains === null ? SPACE_TITLE : spaceLabelOf(domains, muted)
       const bound = label !== SPACE_TITLE
-      if (CHIP_SWITCH_DOMAINS.every((id) => muted.has(id))) return null
+      if (CHIP_SWITCH_DOMAINS.length > 0 && CHIP_SWITCH_DOMAINS.every((id) => muted.has(id))) return null
       return h(
         'button',
         {
@@ -374,7 +373,7 @@
         }
       }, [open])
 
-      if (!open || CHIP_SWITCH_DOMAINS.every((id) => muted.has(id))) return null
+      if (!open || (CHIP_SWITCH_DOMAINS.length > 0 && CHIP_SWITCH_DOMAINS.every((id) => muted.has(id)))) return null
       const panels = __DOMAINS.filter(([, panel]) => typeof panel.chipModal === 'function')
       if (panels.length === 0) return null
       const current = panels.find(([id]) => id === active) ?? panels[0]
@@ -441,9 +440,6 @@
 
     const __DOMAINS = [
       ['model', __D_model],
-      ['skill', __D_skill],
-      ['mcp', __D_mcp],
-      ['plugin', __D_plugin],
     ]
 
     /**
@@ -476,12 +472,9 @@
       /** 测试出口：按域暴露各面板的 __internals（见各包 test/client.test.js）。 */
       __internals: {
         model: __D_model.__internals,
-        skill: __D_skill.__internals,
-        mcp: __D_mcp.__internals,
-        plugin: __D_plugin.__internals,
         // 外壳自己的：chip 文案的逐域裁剪与「哪些域的入口被关了」的读取。
         // 见 test/shell.test.js——这两段在闭包里，不给出口就只能靠人眼看 chip。
-        shell: { spaceLabelOf, CHIP_SWITCH_DOMAINS, readChipMuted },
+        shell: { spaceLabelOf, CHIP_SWITCH_DOMAINS, readChipMuted, allChipSwitchesOff },
       },
       apply(ctx) {
         for (const [id, panel] of __DOMAINS) {

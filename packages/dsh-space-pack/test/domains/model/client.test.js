@@ -327,3 +327,84 @@ test('provider 目录没读到时不判 miss，其余 provider 照判', () => {
   // q 下的路由是「未知」，p 下确实查不到的那条照常列出。
   assert.equal(found.map((item) => item.packId + '|' + item.route).join(','), 'p1|p/gone')
 })
+
+test('DSH 0.3.x：inject 含 remote.models，createCatalog 走 remote.models.catalog() 并响应 remote.$on', async () => {
+  const mod = loadClient(CLIENT)
+  assert.equal(mod.inject.includes('remote.models'), true, '缺少 remote.models 注入会导致 0.3.x 下模型目录为空')
+  const { createHost } = mod.__internals.model
+  let catalogCalls = 0
+  const remoteListeners = new Map()
+  const host = createHost({
+    remote: {
+      models: {
+        catalog() {
+          catalogCalls += 1
+          return Promise.resolve({
+            ok: true,
+            value: {
+              groups: [{ id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
+              failures: [{ id: 'offline', name: 'Offline', message: 'timeout' }],
+            },
+          })
+        },
+      },
+      session: {
+        list() {
+          return Promise.resolve({ ok: true, value: { items: [] } })
+        },
+      },
+      $on(event, fn) {
+        remoteListeners.set(event, fn)
+        return () => remoteListeners.delete(event)
+      },
+    },
+  })
+  host.catalog.load()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const snap = host.catalog.read()
+  assert.equal(snap.phase, 'ready')
+  assert.equal(snap.groups.length, 1)
+  assert.equal(snap.groups[0].id, 'deepseek-account')
+  assert.equal(snap.failures.length, 1)
+  assert.equal(catalogCalls, 1)
+
+  // 验证 apply 订阅了 0.3.x 远程事件并能触发重读。
+  const effects = []
+  mod.apply({
+    remote: host.remote,
+    on: () => () => undefined,
+    effect(fn) {
+      effects.push(fn)
+    },
+    slots: {
+      inject(_name, cb) {
+        cb()
+        return () => undefined
+      },
+      register: () => () => undefined,
+    },
+  })
+  for (const fn of effects) fn()
+  assert.equal(typeof remoteListeners.get('llm/models-updated'), 'function')
+  remoteListeners.get('llm/models-updated')()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(catalogCalls >= 3, true)
+})
+
+test('createHost 支持通过 ctx.get("remote.models") 兜底读取模型目录', async () => {
+  const { createHost } = loadClient(CLIENT).__internals.model
+  const host = createHost({
+    get(name) {
+      if (name === 'remote.models') {
+        return {
+          catalog: () => Promise.resolve({ ok: true, value: { groups: [{ id: 'p1', name: 'P1', models: [] }], failures: [] } }),
+        }
+      }
+      throw new Error('unknown: ' + name)
+    },
+  })
+  host.catalog.load()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(host.catalog.read().phase, 'ready')
+  assert.equal(host.catalog.read().groups[0].id, 'p1')
+})

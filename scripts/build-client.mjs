@@ -160,7 +160,8 @@ async function finish(pkgDir, pkgRoot, out, options) {
 export async function buildOne(pkgDir, options = {}) {
   const pkgRoot = join(ROOT, 'packages', pkgDir)
   const manifest = JSON.parse(await readFile(join(pkgRoot, 'package.json'), 'utf8'))
-  const ids = await dirsOf(join(pkgRoot, 'client', 'domains'))
+  const configured = Array.isArray(manifest.dsh?.spaceDomains) ? manifest.dsh.spaceDomains : null
+  const ids = configured ?? await dirsOf(join(pkgRoot, 'client', 'domains'))
   if (ids.length > 0) return buildSpace(pkgDir, manifest, ids, options)
   return buildLegacy(pkgDir, manifest, options)
 }

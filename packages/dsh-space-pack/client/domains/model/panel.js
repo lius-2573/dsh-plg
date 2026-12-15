@@ -627,16 +627,23 @@
       let loadSeq = 0
 
       const load = () => {
+        const models = host.remote && host.remote.models
         const session = host.remote && host.remote.session
-        if (!session || typeof session.modelCatalog !== 'function') {
-          set('unavailable', [], '宿主没有提供模型目录（remote.session.modelCatalog 不存在），模型下拉为空', [])
+        const fetchCatalog =
+          models && typeof models.catalog === 'function'
+            ? () => models.catalog()
+            : session && typeof session.modelCatalog === 'function'
+              ? () => session.modelCatalog()
+              : null
+        if (fetchCatalog === null) {
+          set('unavailable', [], '宿主没有提供模型目录（remote.models.catalog 不存在），模型下拉为空', [])
           return
         }
         const id = ++loadSeq
         set('loading', snapshot.groups, null, snapshot.failures)
         let pending
         try {
-          pending = session.modelCatalog()
+          pending = fetchCatalog()
         } catch (error) {
           if (id !== loadSeq) return
           set('error', [], '读取模型目录失败：' + String(error), [])
@@ -2859,12 +2866,10 @@
       /** 合并后的 chip 弹层：外壳按 tab 渲染它，本域不再自己注册 overlay。 */
       chipModal: ChipModal,
       chipHost: () => __chipHost,
-      __internals: { pendingKey, createQueue, frozenRank, packListOf, usePending, listWorkspaces, TABS, PackRoster, WorkspaceBoard, SettingsPanel, ChipModal, catalogSettled, providerUnsettled, missingRoutesOf, MissingRoutes },
-      // 依赖声明照抄官方 settings-subagent：remote.session 是独立服务名，
-      // 只声明 remote 拿不到它（ctx.remote.session 会是空的，模型目录读不到）。
-      // 声明里少一个 → 插件停在 pending → 整个设置分区连入口都不出现。
-      // `locale` 只用来判断 chip 的缺省文案该写「默认」还是 Default。
-      inject: ['slots', 'remote', 'remote.session'],
+      __internals: { pendingKey, createQueue, frozenRank, packListOf, usePending, listWorkspaces, TABS, PackRoster, WorkspaceBoard, SettingsPanel, ChipModal, catalogSettled, providerUnsettled, missingRoutesOf, MissingRoutes, createHost, createCatalog },
+      // DSH 0.3.x 中模型目录挂在独立服务 `remote.models`（`remote.models.catalog()`），
+      // `remote.session` 仍用于读取会话/工作区列表，必须同时声明。
+      inject: ['slots', 'remote', 'remote.session', 'remote.models'],
       apply(ctx) {
         // 兜底：client 模块的 apply 抛错会把 web boot 判成 entry failed，桌面端整个起不来。
         // 任何意外都只降级成「面板不出来」，绝不连坐宿主。
@@ -2892,6 +2897,23 @@
       if (typeof ctx.on === 'function') {
         ctx.effect(() => ctx.on('llm/adapters-updated', () => host.catalog.load()), 'model-pack: 适配器变化')
         ctx.effect(() => ctx.on('connection/reset', () => host.catalog.load()), 'model-pack: 连接重置')
+      }
+      if (host.remote && typeof host.remote.$on === 'function') {
+        const subscribeRemote = (eventName, label) => {
+          ctx.effect(() => {
+            try {
+              const off = host.remote.$on(eventName, () => host.catalog.load())
+              return typeof off === 'function' ? off : () => {}
+            } catch {
+              return () => {}
+            }
+          }, label)
+        }
+        subscribeRemote('llm/adapters-updated', 'model-pack: 远程适配器变化')
+        subscribeRemote('llm/models-updated', 'model-pack: 远程模型目录变化')
+        subscribeRemote('settings/document-updated', 'model-pack: 远程设置变化')
+        subscribeRemote('credentials/record-updated', 'model-pack: 远程凭据记录变化')
+        subscribeRemote('credentials/reference-updated', 'model-pack: 远程凭据引用变化')
       }
 
       // 组件类型必须是稳定的标识符：写成内联箭头函数的话，每次渲染都是新类型，
