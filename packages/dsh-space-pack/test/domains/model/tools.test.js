@@ -403,3 +403,28 @@ test('注册全程不抛：取不到 tools 服务时返回 null', () => {
   assert.equal(registerTierTool({}, harness.deps), null)
   assert.equal(registerTierTool(undefined, harness.deps), null)
 })
+
+test('DSH 0.3.x：工具声明 host=independent，支持透传并回传子智能体 name', async () => {
+  const harness = makeHarness({
+    subagentsReplace: {
+      startActivation: async (spec) => {
+        harness.started.push(spec)
+        return { childId: 'child-03', name: spec.name ?? 'agent-1' }
+      },
+    },
+  })
+  const { agent, registered } = makeAgent()
+
+  registerTierTool(agent, harness.deps)
+  assert.equal(registered[0].host, 'independent')
+
+  const result = await executeOf(registered, 'tier1', { name: 'scout-worker' }, { agent })
+  assert.deepEqual(result, {
+    kind: 'activation',
+    subagentId: 'child-03',
+    name: 'scout-worker',
+    tier: 'tier1',
+  })
+  assert.equal(harness.started[0].name, 'scout-worker')
+  assert.equal(harness.started[0].label, 't1')
+})

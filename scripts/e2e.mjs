@@ -17,12 +17,13 @@
 
 import { spawn } from 'node:child_process'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { closeSync, existsSync, openSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const HOME = join(ROOT, '.tmp', 'e2e', 'home')
+const XDG = join(ROOT, '.tmp', 'e2e', 'xdg')
 const PROFILE = 'e2e-verify'
 /**
  * 端口。
@@ -31,9 +32,15 @@ const PROFILE = 'e2e-verify'
  * 实测覆盖 3139–3238，落在里面的端口 listen 会报 `EACCES`，而 dsh 把这条错误藏在
  * stderr 里，表现是「进程起来了但端口不通」。3300 不在任何保留段内。
  */
-const PORT = 3300
-// 合并后只装 Space Pack：四域的路由与命令都由它提供，旧包不再进 profile。
-const PACKAGES = ['dsh-space-pack', 'dsh-lsp-lens']
+const PORT = Number(process.env.E2E_PORT || 3300)
+const SPACE_MANIFEST = JSON.parse(readFileSync(join(ROOT, 'packages', 'dsh-space-pack', 'package.json'), 'utf8'))
+const SPACE_DOMAINS = Array.isArray(SPACE_MANIFEST?.dsh?.spaceDomains)
+  ? SPACE_MANIFEST.dsh.spaceDomains
+  : ['model', 'skill', 'mcp', 'plugin']
+const hasDomain = (id) => SPACE_DOMAINS.includes(id)
+const MODEL_ONLY = SPACE_DOMAINS.length === 1 && SPACE_DOMAINS[0] === 'model'
+// 合并后只装 Space Pack；仅挂载 model 域的 0.3.x 适配分支不连带装未迁移的 dsh-lsp-lens。
+const PACKAGES = MODEL_ONLY ? ['dsh-space-pack'] : ['dsh-space-pack', 'dsh-lsp-lens']
 /**
  * 装发布产物而不是源码链接。
  *
@@ -77,7 +84,16 @@ function childEnv(extra = {}) {
     if (key.startsWith('DSH_')) continue
     env[key] = value
   }
-  return { ...env, DSH_HOME: HOME, ...extra }
+  return {
+    ...env,
+    DSH_HOME: HOME,
+    XDG_DATA_HOME: join(XDG, 'data'),
+    XDG_CACHE_HOME: join(XDG, 'cache'),
+    XDG_STATE_HOME: join(XDG, 'state'),
+    PNPM_HOME: join(XDG, 'pnpm'),
+    npm_config_cache: join(XDG, 'npm-cache'),
+    ...extra,
+  }
 }
 
 async function run(command, args) {
@@ -267,13 +283,15 @@ async function main() {
   await writeFile(join(foreignDir, 'lib', 'index.js'), 'export const name = ' + JSON.stringify(FOREIGN) + '\n')
   await writeFile(join(foreignDir, 'cordis.patch.yml'), '[]\n')
 
-  // 第二个 profile 与当前 profile 同住一个 DSH_HOME：这正是串味的现场。
-  const madeOther = await run('dsh', [OTHER, '--from-default-profile', 'web', '--dump-config'])
+  // 第二个 profile 与当前 profile 同住一个 DSH_HOME：这正是串味的现场（仅启用 plugin 域时需要）。
+  const madeOther = hasDomain('plugin')
+    ? await run('dsh', [OTHER, '--from-default-profile', 'web', '--dump-config'])
+    : { code: 1 }
   const addedForeign =
-    madeOther.code === 0
+    hasDomain('plugin') && madeOther.code === 0
       ? await run('dsh', ['plugin', '--profile', OTHER, 'add', 'link:' + foreignDir])
       : { code: 1 }
-  const foreignReady = madeOther.code === 0 && addedForeign.code === 0
+  const foreignReady = hasDomain('plugin') && madeOther.code === 0 && addedForeign.code === 0
 
   // ---------- 起服务 ----------
   const serverLog = join(ROOT, '.tmp', 'e2e', 'server.log')
@@ -321,7 +339,7 @@ async function main() {
     // 只验 `typeof x === 'string'` 挡不住任何东西：`'explicit-on'` 与 `'follow-off'`
     // 都是字符串。这里造出四种档位各一条，逐条验具体值——`rank` 的取值规则是
     // 分包页排序与开关显示的唯一来源，错了就是整页显示成同一份值。
-    {
+    if (hasDomain('skill')) {
       const P = '/api/skill-pack'
       const g0 = await post(P + '/global', {})
       const names = (g0.json.value?.skills ?? []).map((row) => row.name)
@@ -378,7 +396,7 @@ async function main() {
       check('skill: 视图带 diff', Array.isArray(g.json.value?.diff), typeof g.json.value?.diff)
       check('skill: 视图带 groupRanks', typeof g.json.value?.groupRanks === 'object', typeof g.json.value?.groupRanks)
     }
-    {
+    if (hasDomain('plugin')) {
       const P = '/api/plugin-pack'
       const g = await post(P + '/global', {})
       const rows = g.json.value?.plugins ?? []
@@ -406,7 +424,7 @@ async function main() {
       check('plugin: 视图带 diff', Array.isArray(g.json.value?.diff), typeof g.json.value?.diff)
       check('plugin: 视图带 groupRanks', typeof g.json.value?.groupRanks === 'object', typeof g.json.value?.groupRanks)
     }
-    {
+    if (hasDomain('mcp')) {
       const P = '/api/mcp-pack'
       const g = await post(P + '/global', {})
       const row = g.json.value?.rows?.[0]
@@ -482,12 +500,21 @@ async function main() {
           { a: sessA.json?.result?.error, b: sessB.json?.result?.error })
 
         if (typeof sidA === 'string' && typeof sidB === 'string') {
-          // 四个域的工作区视图都按会话所属工作区求值。
+          if (hasDomain('model')) {
+            const stateA = await post('/api/space-pack/state', { sessionId: sidA })
+            const stateB = await post('/api/space-pack/state', { sessionId: sidB })
+            check('space: 会话聚合返回已挂载域清单',
+              stateA.json.ok === true && Array.isArray(stateA.json.value?.domains) &&
+              stateA.json.value.domains.map((d) => d.id).join(',') === SPACE_DOMAINS.join(','),
+              stateA.json)
+            check('space: 两个会话聚合读均成功', stateB.json.ok === true, stateB.json)
+          }
+          // 已挂载的三域工作区视图都按会话所属工作区求值。
           const views = [
             ['skill', '/api/skill-pack/workspace'],
             ['plugin', '/api/plugin-pack/workspace'],
             ['mcp', '/api/mcp-pack/workspace'],
-          ]
+          ].filter(([pkg]) => hasDomain(pkg))
           for (const [pkg, path] of views) {
             const va = await post(path, { sessionId: sidA })
             const vb = await post(path, { sessionId: sidB })
@@ -499,45 +526,36 @@ async function main() {
               vb.json.value?.cwd ?? vb.json.error)
           }
 
-          // 两个会话各自读到自己的工作区：验的是真实装配出来的 Agent 上
-          // `cwdFromAgent` 能拿到 header.cwd（单测用的是假对象，验不到这条路径）。
-          //
-          // 「读投影还是读 header」的分歧这里验不到：两个会话都没 cd 过，投影值与
-          // header 相同。那条由 pack-core 单测的「模型 cd 之后 pack 不跟着变」覆盖。
-          const viewA = await post('/api/skill-pack/workspace', { sessionId: sidA })
-          const viewB = await post('/api/skill-pack/workspace', { sessionId: sidB })
-          check('工作区: 两个会话读到各自的工作区',
-            viewA.json.value?.cwd !== viewB.json.value?.cwd,
-            { a: viewA.json.value?.cwd, b: viewB.json.value?.cwd })
+          if (hasDomain('skill')) {
+            const viewA = await post('/api/skill-pack/workspace', { sessionId: sidA })
+            const viewB = await post('/api/skill-pack/workspace', { sessionId: sidB })
+            check('工作区: 两个会话读到各自的工作区',
+              viewA.json.value?.cwd !== viewB.json.value?.cwd,
+              { a: viewA.json.value?.cwd, b: viewB.json.value?.cwd })
 
-          // 落地进行中保存不许挂住：一路新建会话（触发 agent/created 落地），一路连发
-          // 保存。修复后 reapply 会等落地收尾——若某条落地路径忘了结算 settled，保存会
-          // 一直挂着。每个请求都用硬上限包一层，让失败落在断言上，而不是把整条 e2e
-          // 卡到 runner 超时、只留下「超时」两个字。
-          const P = '/api/skill-pack'
-          const timed = (promise, ms) =>
-            Promise.race([
-              promise,
-              new Promise((resolve) =>
-                setTimeout(() => resolve({ status: 0, json: { error: 'timeout' }, timedOut: true }), ms),
-              ),
+            const P = '/api/skill-pack'
+            const timed = (promise, ms) =>
+              Promise.race([
+                promise,
+                new Promise((resolve) =>
+                  setTimeout(() => resolve({ status: 0, json: { error: 'timeout' }, timedOut: true }), ms),
+                ),
+              ])
+            const baseChip = (await post(P + '/global', {})).json.value?.ui?.showChip === true
+            const started = Date.now()
+            const burst = await Promise.all([
+              timed(rpc('session/create', { request: { workspaceId: idA } }), 3000),
+              timed(post(P + '/apply', { commands: [{ op: 'showChip', value: true }] }), 3000),
+              timed(post(P + '/apply', { commands: [{ op: 'showChip', value: false }] }), 3000),
+              timed(post(P + '/apply', { commands: [{ op: 'showChip', value: true }] }), 3000),
             ])
-          // 并发落地的完成顺序不定，先把开关记下来，收尾还原——否则后面
-          // 「试算不落盘」的基线会被这一轮改掉，那条断言会以看似无关的方式变红。
-          const baseChip = (await post(P + '/global', {})).json.value?.ui?.showChip === true
-          const started = Date.now()
-          const burst = await Promise.all([
-            timed(rpc('session/create', { request: { workspaceId: idA } }), 3000),
-            timed(post(P + '/apply', { commands: [{ op: 'showChip', value: true }] }), 3000),
-            timed(post(P + '/apply', { commands: [{ op: 'showChip', value: false }] }), 3000),
-            timed(post(P + '/apply', { commands: [{ op: 'showChip', value: true }] }), 3000),
-          ])
-          const saves = burst.slice(1)
-          const elapsed = Date.now() - started
-          await post(P + '/apply', { commands: [{ op: 'showChip', value: baseChip }] })
-          check('skill: 并发落地时保存不挂住',
-            saves.every((r) => r.timedOut !== true && r.json?.ok === true) && elapsed < 3000,
-            { elapsed, outcomes: saves.map((r) => r.status) })
+            const saves = burst.slice(1)
+            const elapsed = Date.now() - started
+            await post(P + '/apply', { commands: [{ op: 'showChip', value: baseChip }] })
+            check('skill: 并发落地时保存不挂住',
+              saves.every((r) => r.timedOut !== true && r.json?.ok === true) && elapsed < 3000,
+              { elapsed, outcomes: saves.map((r) => r.status) })
+          }
         }
       }
     }
@@ -547,7 +565,7 @@ async function main() {
       ['skill', '/api/skill-pack'],
       ['plugin', '/api/plugin-pack'],
       ['mcp', '/api/mcp-pack'],
-    ]) {
+    ].filter(([id]) => hasDomain(id))) {
       const g0 = await post(P + '/global', {})
       const before = g0.json.value.packs.length
 
@@ -609,18 +627,29 @@ async function main() {
 
     // ---------- 跨包信封一致性 ----------
     {
-      const bad = await post('/api/skill-pack/apply', { commands: [{ op: 'nope' }] })
-      const bad2 = await post('/api/plugin-pack/apply', { commands: [{ op: 'nope' }] })
-      const bad3 = await post('/api/mcp-pack/apply', { commands: [{ op: 'nope' }] })
-      const bad4 = await post('/api/model-pack/apply', { commands: [{ op: 'nope' }] })
-      const codes = [bad, bad2, bad3, bad4].map((r) => r.json.error?.code)
-      check('四域对坏命令回同一个 code', codes.every((c) => c === 'bad-request'), codes)
-      check('四域 HTTP 恒 200', [bad, bad2, bad3, bad4].every((r) => r.status === 200),
-        [bad, bad2, bad3, bad4].map((r) => r.status))
+      const mountedEndpoints = [
+        ['skill', '/api/skill-pack/apply'],
+        ['plugin', '/api/plugin-pack/apply'],
+        ['mcp', '/api/mcp-pack/apply'],
+        ['model', '/api/model-pack/apply'],
+      ].filter(([id]) => hasDomain(id))
+      const results = await Promise.all(mountedEndpoints.map(([, url]) => post(url, { commands: [{ op: 'nope' }] })))
+      const codes = results.map((r) => r.json.error?.code)
+      check('已挂载域对坏命令回同一个 code', codes.every((c) => c === 'bad-request'), codes)
+      check('已挂载域 HTTP 恒 200', results.every((r) => r.status === 200), results.map((r) => r.status))
+
+      for (const [id, url] of [
+        ['skill', '/api/skill-pack/global'],
+        ['plugin', '/api/plugin-pack/global'],
+        ['mcp', '/api/mcp-pack/global'],
+      ].filter(([pkg]) => !hasDomain(pkg))) {
+        const res = await post(url, {})
+        check(id + ': 未挂载域路由返回 404', res.status === 404, res.status)
+      }
     }
 
     // ---------- 并发写同一份 pack ----------
-    {
+    if (hasDomain('skill')) {
       // 两个请求同时改同一张 pack 的不同项：串行化由 withFileLock 保证，
       // 两条都必须落地，不能一条覆盖另一条。
       const P = '/api/skill-pack'
@@ -641,7 +670,7 @@ async function main() {
     }
 
     // ---------- 插件重载后的补落地 ----------
-    {
+    if (hasDomain('skill')) {
       // 重载插件会让 hooks 重新 bootstrap：已有会话不会再收到 agent/created，
       // 只能靠 bootstrap 主动枚举。这里验的是「重载后策略仍然生效」——
       // 关掉一个 skill，重载，再读，它仍然是关的。
@@ -671,7 +700,9 @@ async function main() {
     // 单包测试能验 `profileDirs()` 的返回值，验不到「profileContext 是否真的注入到了
     // 插件进程」——那只有真实装配路径能验。第二个 profile 在**起服务之前**就建好，
     // 否则面板读的是启动时写下的缓存，串味也看不出来（这条断言就抓不住 bug）。
-    if (!foreignReady) {
+    if (!hasDomain('plugin')) {
+      // plugin 域未挂载时不测 plugin-pack 目录扫描
+    } else if (!foreignReady) {
       skip('目录范围: 第二个 profile 没建起来，跳过')
     } else {
       const view = await post('/api/plugin-pack/global', {})
@@ -697,15 +728,11 @@ async function main() {
       )
     }
 
-    // ---------- lsp-lens 装配 ----------
-    //
-    // 这几条抓的是「装上了但没跑起来」：手工复制会被 pnpm 清掉、inject 写了模板里
-    // 没有的服务会让插件 pending、entry 级 inject 覆盖模块导出。真实宿主启动一次
-    // 就能看出来，假 ctx 单测看不出来。
+    // ---------- space-pack 与（可选）lsp-lens 装配 ----------
     {
       const dump = await run('dsh', ['--profile', PROFILE, '--dump-config'])
-      const occurrences = (dump.stdout.match(/id: lsp-lens/g) ?? []).length
-      check('lsp-lens: dump 里恰好一条 entry', occurrences === 1, 'occurrences=' + String(occurrences))
+      const spaceOccurrences = (dump.stdout.match(/id: space-pack/g) ?? []).length
+      check('space-pack: dump 里恰好一条 entry', spaceOccurrences === 1, 'occurrences=' + String(spaceOccurrences))
 
       let profilePkg = {}
       try {
@@ -714,10 +741,7 @@ async function main() {
         profilePkg = {}
       }
       const bundles = profilePkg?.dsh?.profile?.bundles ?? []
-      check('lsp-lens: 在 profile bundles 里', bundles.includes('@dreanzy/dsh-lsp-lens'), JSON.stringify(bundles))
-
-      const libPath = join(HOME, 'profiles', PROFILE, 'node_modules', '@dreanzy', 'dsh-lsp-lens', 'lib', 'index.js')
-      check('lsp-lens: 包已安装', existsSync(libPath), libPath)
+      check('space-pack: 在 profile bundles 里', bundles.includes('@dreanzy/dsh-space-pack'), JSON.stringify(bundles))
 
       let serverText = ''
       try {
@@ -725,10 +749,22 @@ async function main() {
       } catch {
         serverText = ''
       }
-      const broken = serverText
+      const spaceBroken = serverText
         .split('\n')
-        .filter((line) => /lsp-lens/.test(line) && /(missing|error|pending|failed)/i.test(line))
-      check('lsp-lens: 启动无 missing/error', broken.length === 0, broken.slice(0, 3))
+        .filter((line) => /space-pack/.test(line) && /(missing|error|pending|failed)/i.test(line))
+      check('space-pack: 启动无 missing/error', spaceBroken.length === 0, spaceBroken.slice(0, 3))
+
+      if (PACKAGES.includes('dsh-lsp-lens')) {
+        const occurrences = (dump.stdout.match(/id: lsp-lens/g) ?? []).length
+        check('lsp-lens: dump 里恰好一条 entry', occurrences === 1, 'occurrences=' + String(occurrences))
+        check('lsp-lens: 在 profile bundles 里', bundles.includes('@dreanzy/dsh-lsp-lens'), JSON.stringify(bundles))
+        const libPath = join(HOME, 'profiles', PROFILE, 'node_modules', '@dreanzy', 'dsh-lsp-lens', 'lib', 'index.js')
+        check('lsp-lens: 包已安装', existsSync(libPath), libPath)
+        const broken = serverText
+          .split('\n')
+          .filter((line) => /lsp-lens/.test(line) && /(missing|error|pending|failed)/i.test(line))
+        check('lsp-lens: 启动无 missing/error', broken.length === 0, broken.slice(0, 3))
+      }
     }
 
     // ---------- 原型链 op 不被当成 internal ----------
@@ -738,7 +774,7 @@ async function main() {
         ['plugin', '/api/plugin-pack'],
         ['mcp', '/api/mcp-pack'],
         ['model', '/api/model-pack'],
-      ]) {
+      ].filter(([id]) => hasDomain(id))) {
         const r = await post(P + '/apply', { commands: [{ op: 'toString' }] })
         check(pkg + ': 原型链 op 回 bad-request', r.json.error?.code === 'bad-request', r.json.error?.code)
       }
@@ -751,7 +787,7 @@ async function main() {
         ['skill', '/api/skill-pack'],
         ['plugin', '/api/plugin-pack'],
         ['mcp', '/api/mcp-pack'],
-      ]) {
+      ].filter(([id]) => hasDomain(id))) {
         const r = await post(P + '/apply', { commands: [{ op: 'createPack', name: longName }] })
         const why = (r.json.value?.warnings ?? []).find((w) => /过长/.test(w))
         // 写失败不报错信封：面板要的是「最新状态 + 为什么没写进去」。
@@ -763,26 +799,28 @@ async function main() {
 
     // ---------- 域开关（ADR-0023） ----------
     //
-    // 验两件事：开关能读写；关闭的是**生效面**而不是配置面——关掉技能域之后，
-    // 它自己的 /api/skill-pack/global 仍要读得出原策略，否则「关掉再改配置」这条路断了。
+    // 验两件事：开关能读写；关闭的是**生效面**而不是配置面——关掉域之后，
+    // 它自己的配置读路由仍要读得出原策略，否则「关掉再改配置」这条路断了。
     {
+      const toggleTarget = hasDomain('skill') ? 'skill' : 'model'
+      const readTargetUrl = toggleTarget === 'skill' ? '/api/skill-pack/global' : '/api/model-pack/read'
       const before = await post('/api/space-pack/settings', {})
-      check('space: 域开关默认全开', before.json.value?.settings?.domains?.skill === true, before.json.value?.settings?.domains)
+      check('space: 域开关默认开启', before.json.value?.settings?.domains?.[toggleTarget] === true, before.json.value?.settings?.domains)
 
-      const off = await post('/api/space-pack/apply', { domains: { skill: false } })
-      check('space: 关掉技能域成功', off.json.ok === true, off.json)
+      const off = await post('/api/space-pack/apply', { domains: { [toggleTarget]: false } })
+      check('space: 关掉目标域成功', off.json.ok === true, off.json)
 
       const after = await post('/api/space-pack/settings', {})
-      check('space: 技能域已标记关闭', after.json.value?.settings?.domains?.skill === false, after.json.value?.settings?.domains)
+      check('space: 目标域已标记关闭', after.json.value?.settings?.domains?.[toggleTarget] === false, after.json.value?.settings?.domains)
 
-      const readable = await post('/api/skill-pack/global', {})
+      const readable = await post(readTargetUrl, {})
       check('space: 关闭的域路由仍可读（配置面不随开关撤销）', readable.json.ok === true, readable.json.error)
 
       const stateRes = await post('/api/space-pack/state', {})
       check('space: 聚合读缺 sessionId 回 bad-request', stateRes.json.error?.code === 'bad-request', stateRes.json)
 
-      const back = await post('/api/space-pack/apply', { domains: { skill: true } })
-      check('space: 重新打开技能域成功', back.json.ok === true, back.json)
+      const back = await post('/api/space-pack/apply', { domains: { [toggleTarget]: true } })
+      check('space: 重新打开目标域成功', back.json.ok === true, back.json)
     }
 
   } finally {

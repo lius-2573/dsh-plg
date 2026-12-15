@@ -83,6 +83,7 @@ interface ToolExecLike {
 interface TierToolResult {
   readonly kind: 'activation' | 'error'
   readonly subagentId?: string
+  readonly name?: string
   readonly tier?: string
   readonly message?: string
 }
@@ -162,6 +163,7 @@ function parametersFor(ids: readonly string[]): Record<string, unknown> {
       tier: { type: 'string', enum: [...ids], description: 'Difficulty tier id; see the tier table in the description.' },
       prompt: { type: 'string', description: 'The complete task description; the subagent cannot see this conversation.' },
       label: { type: 'string', description: 'A 3-5 word display name.' },
+      name: { type: 'string', description: "Optional subagent name (1-32 lower-case letters, digits, or hyphens, starting with a letter; not 'lead')." },
       cwd: { type: 'string', description: "The subagent's initial working directory; defaults to the caller's." },
     },
     required: ['tier', 'prompt'],
@@ -291,7 +293,7 @@ async function startSubagent(
   args: Record<string, unknown>,
   parent: unknown,
   signal: unknown,
-): Promise<string> {
+): Promise<{ childId: string; name?: string }> {
   const subagents = deps.subagents
   if (subagents === undefined || subagents === null) throw new Error('subagents service unavailable')
   const start = subagents['startActivation']
@@ -313,6 +315,8 @@ async function startSubagent(
   }
   const cwd = args['cwd']
   if (typeof cwd === 'string' && cwd.trim() !== '') spec['cwd'] = cwd
+  const requestedName = args['name']
+  if (typeof requestedName === 'string' && requestedName.trim() !== '') spec['name'] = requestedName.trim()
 
   // 宿主默认的递归预算（maxDepth，缺省 1）必须由调用方带上：官方 subagent 工具传
   // resolveMaxDepth 的结果，本工具不传就会绕过它——用户把 maxDepth 设成 0 时，
@@ -323,15 +327,17 @@ async function startSubagent(
     if (typeof maxDepth === 'number') spec['maxDepth'] = maxDepth
   }
   // 标签前缀 `t1`…`t4`：委派一多，光看名字分不出哪条是深算、哪条是侦察。
-  // 用户给的 label 接在后面，没有 label 就只留前缀。
+  // 用户给的 label 接在后面，没有 label 就只留前缀；DSH 0.3.x 要求 continuable 子代理 label 必为 string。
   const given = typeof args['label'] === 'string' ? args['label'].trim() : ''
   const prefix = TIER_SHORT[args['tier'] as TierId] ?? ''
-  if (prefix !== '') spec['label'] = given === '' ? prefix : prefix + ' ' + given
+  spec['label'] = prefix !== '' ? (given === '' ? prefix : prefix + ' ' + given) : (given === '' ? String(args['tier'] ?? 'subagent') : given)
 
   const activation = await (start as (value: unknown) => Promise<unknown>).call(subagents, spec)
-  const childId = (activation as { childId?: unknown } | null | undefined)?.childId
+  const record = activation as { childId?: unknown; name?: unknown } | null | undefined
+  const childId = record?.childId
   if (typeof childId !== 'string' || childId === '') throw new Error('startActivation did not return a childId')
-  return childId
+  const name = typeof record?.name === 'string' && record.name !== '' ? record.name : undefined
+  return name === undefined ? { childId } : { childId, name }
 }
 
 function errorResult(message: string, tier?: string): TierToolResult {
@@ -385,14 +391,19 @@ async function runTool(
         warn(deps, `subagent_tier：档 ${tierArg} 的路由 ${routeLabel(route)} 探测失败，试下一条：${probeError}`)
         continue
       }
-      let subagentId: string
+      let started: { childId: string; name?: string }
       try {
-        subagentId = await startSubagent(deps, route, prompt, args, agent, exec?.signal)
+        started = await startSubagent(deps, route, prompt, args, agent, exec?.signal)
       } catch (error) {
         warn(deps, `subagent_tier：档 ${tierArg} 用 ${routeLabel(route)} 启动失败：${String(error)}`)
         return errorResult(`Tier ${tierArg} route ${routeLabel(route)} passed the probe but failed to start: ${String(error)}. Per policy, no fallback retry.`, tierArg)
       }
-      return { kind: 'activation', subagentId, tier: tierArg }
+      return {
+        kind: 'activation',
+        subagentId: started.childId,
+        ...(started.name === undefined ? {} : { name: started.name }),
+        tier: tierArg,
+      }
     }
 
     const tried = failures.length === 0 ? '（无可尝试的路由）' : failures.join('；')
@@ -413,6 +424,7 @@ const OUTPUT_SCHEMA = {
   properties: {
     kind: { type: 'string', enum: ['activation', 'error'], description: 'activation = started; error = not started, see message.' },
     subagentId: { type: 'string', description: 'Session id of the started subagent.' },
+    name: { type: 'string', description: 'Model-facing subagent name in the collaboration tree (DSH 0.3.x).' },
     tier: { type: 'string', description: 'The tier id used for this dispatch.' },
     message: { type: 'string', description: 'Failure reason, including the routes that were tried.' },
   },
@@ -489,6 +501,7 @@ export function registerTierTool(
     let disposed = false
     const definition = {
       name: TIER_TOOL_NAME,
+      host: 'independent' as const,
       get description(): string {
         return state.description
       },
@@ -500,9 +513,10 @@ export function registerTierTool(
         render: (args: unknown, value: TierToolResult) => {
           const tier = (args as { tier?: unknown } | null)?.tier
           const suffix = typeof tier === 'string' ? `（${tier}）` : ''
+          const who = value.name !== undefined ? `${value.name} [${value.subagentId ?? ''}]` : (value.subagentId ?? '')
           return [{
             type: 'text',
-            text: value.kind === 'activation' ? `已启动子智能体 ${value.subagentId ?? ''}${suffix}` : (value.message ?? '未启动子智能体'),
+            text: value.kind === 'activation' ? `已启动子智能体 ${who}${suffix}` : (value.message ?? '未启动子智能体'),
           }]
         },
       },
