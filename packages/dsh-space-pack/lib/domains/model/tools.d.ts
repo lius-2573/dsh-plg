@@ -24,10 +24,7 @@ export interface TierToolDeps {
     resolveFor(cwd: string | null): Promise<ResolvedPack>;
     /** 宿主 llm 服务，只用 resolveCallConfig */
     llm: {
-        resolveCallConfig(sel: unknown): {
-            provider: string;
-            model: string;
-        };
+        resolveCallConfig(sel: unknown): unknown;
     } | undefined;
     /** 宿主 subagents 服务，只用 startActivation 与 providerOf/能力探测 */
     subagents: Record<string, unknown> | undefined;
@@ -58,9 +55,7 @@ export declare function probeSupport(deps: TierToolDeps): TierSupport;
 /**
  * 注册到该 agent 作用域。返回 disposer；能力不足返回 `null`（不抛）。
  *
- * 注册是同步的，而 pack 解析是异步的，所以描述与 `tier` 枚举先给出厂四档表，
- * 注册后立刻异步刷新成该 agent 实际 pack 的档位。调用方应当先用 `describeTiers`
- * 判断「有没有可用档」，没有就不调用本函数——注册之后再撤销，会让已经 deny 掉
- * 官方 `subagent` 的模型两个工具都没有。
+ * hooks 传入已经求值的 pack，确保宿主在 register 时取得正确枚举，且创建期间不重复读盘。
+ * 独立调用未传快照时才异步获取目录。
  */
-export declare function registerTierTool(agent: unknown, deps: TierToolDeps, known?: TierSupport): (() => void) | null;
+export declare function registerTierTool(agent: unknown, deps: TierToolDeps, known?: TierSupport, initial?: ResolvedPack): (() => void) | null;

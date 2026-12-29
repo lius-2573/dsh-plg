@@ -77,19 +77,17 @@ export function apply(ctx, options = {}) {
     // 统一释放：退订两个事件，并把每个 agent 上的工具、限制、段全部注销。
     context.effect(() => hooks.stopAll);
     /**
-     * 写后动作：把 default pack 的会话路由同步成进程级默认模型，并让空白会话的模型位
-     * 跟着新路由走。
+     * 只有用户明确保存 default 的会话路由才同步进程默认。启动、普通绑定、试算、
+     * 改档和保存 UI 都不能覆盖用户在官方设置中选定的默认模型。
      *
      * 与另外三个领域的关键差别：**已存在的会话不会被改**——路由在会话创建时写进会话日志。
      * 所以命令的结果文本必须写明「新会话生效」，否则用户会以为改了没生效。
      */
-    const afterWrite = async () => {
-        try {
+    const afterWrite = async (sync = false) => {
+        if (!enabled())
+            return;
+        if (sync)
             await syncDefaultModel(context);
-        }
-        catch (error) {
-            context.logger.warn(name + ': 同步默认模型失败：' + String(error));
-        }
         try {
             await hooks.refreshBlankSessions();
         }
@@ -108,17 +106,20 @@ export function apply(ctx, options = {}) {
         // 依赖在这里组装，纯模块那边只认签名：
         // 读写与求值来自 policy，`support` / `lastError` 来自 hooks（探测结果与最近一次失败）。
         const deps = {
-            loadState: (cwd) => loadState(cwd),
-            // 每次落盘后同步一次默认模型：改了 default pack 的会话路由就可能改变「新会话该用什么」。
-            // 再让空白会话的模型位跟着新路由走：用户刚在面板上点了保存，界面必须立刻对得上。
-            applyCommands: async (cwd, commands) => {
-                const state = await applyCommands(cwd, commands);
-                void afterWrite();
+            context,
+            loadState: (cwd, workspaceId) => loadState(cwd, { workspaceId }),
+            applyCommands: async (cwd, commands, workspaceId) => {
+                const sync = commands.some(command => (command.op === 'putPack' || command.op === 'packSession') && command.packId === 'default');
+                const before = sync ? (await loadState(null)).packs.packs.default?.session : undefined;
+                const state = await applyCommands(cwd, commands, { workspaceId });
+                if (state.written && commands.some(command => !['defaultTab', 'showChip'].includes(command.op))) {
+                    await afterWrite(sync && JSON.stringify(before) !== JSON.stringify(state.packs.packs.default?.session));
+                }
                 return state;
             },
             // 试算不落盘，也不重新落地：面板每点一次控件都会调它，跟着同步默认模型与重施加
             // 会把「还没保存」的东西施加到已有会话上。
-            previewCommands: (cwd, commands) => previewCommands(cwd, commands),
+            previewCommands: (cwd, commands, workspaceId) => previewCommands(cwd, commands, { workspaceId }),
             resolve: (state, cwd) => resolve(state, cwd),
             resolvePrompt: (overrides) => resolvePrompt(overrides),
             builtinPrompt: () => BUILTIN_PROMPT,
@@ -132,8 +133,6 @@ export function apply(ctx, options = {}) {
         }, (path, error) => context.logger.warn(name + ': 注册路由失败（' + path + '）：' + String(error)));
         context.effect(() => dispose);
     });
-    // 启动时补一次：插件装上/重启后，默认模型可能还停留在上一次手动选择的值。
-    void syncDefaultModel(context);
     context.logger.info(name + ': applied');
     return { ...hooks, bind };
 }

@@ -14,6 +14,7 @@
  * 宿主 `tools.register()` 只读 `name` / `output` / `parameters`，形状一致即可。
  */
 
+import { resolve as resolvePath } from 'node:path'
 import { cwdFromAgent } from '../../core/index.js'
 import { TIER_DEFAULT_NAMES, TIER_IDS, isTierId, selectionOf, type Route, type TierId } from './pack.js'
 import type { ResolvedPack } from './policy.js'
@@ -50,7 +51,7 @@ export interface TierToolDeps {
   /** 解析 cwd 当前生效的 pack；由编排层注入，测试用替身 */
   resolveFor(cwd: string | null): Promise<ResolvedPack>
   /** 宿主 llm 服务，只用 resolveCallConfig */
-  llm: { resolveCallConfig(sel: unknown): { provider: string; model: string } } | undefined
+  llm: { resolveCallConfig(sel: unknown): unknown } | undefined
   /** 宿主 subagents 服务，只用 startActivation 与 providerOf/能力探测 */
   subagents: Record<string, unknown> | undefined
   logger: { warn(message: string): void }
@@ -156,19 +157,24 @@ export function describeTiers(resolved: ResolvedPack): string | null {
 }
 
 /** 参数 schema：`tier` 的枚举就是当前可用的档。 */
-function parametersFor(ids: readonly string[]): Record<string, unknown> {
+function parametersFor(ids: readonly string[]) {
   return {
     type: 'object',
+    additionalProperties: false,
     properties: {
       tier: { type: 'string', enum: [...ids], description: 'Difficulty tier id; see the tier table in the description.' },
       prompt: { type: 'string', description: 'The complete task description; the subagent cannot see this conversation.' },
       label: { type: 'string', description: 'A 3-5 word display name.' },
       name: { type: 'string', description: "Optional subagent name (1-32 lower-case letters, digits, or hyphens, starting with a letter; not 'lead')." },
-      cwd: { type: 'string', description: "The subagent's initial working directory; defaults to the caller's." },
+      cwd: { type: 'string', description: "Optional local directory. Omit to inherit; a remote execution host requires the caller's directory." },
     },
     required: ['tier', 'prompt'],
   }
 }
+
+// 与 schema 共享允许的键。直接调用 execute 也要拒绝模型路由、嵌套选项和通道覆盖；
+// 仅允许字符串参数传入，宿主的 agentOptions 只能来自 pack 中已保存的路由。
+const INPUT_FIELDS = parametersFor(TIER_IDS).properties
 
 /* ------------------------------------------------------------------ *
  * 能力探测
@@ -229,10 +235,7 @@ function readCwd(value: unknown): string | typeof EMPTY | undefined {
 }
 
 /**
- * 调用方所属工作区。
- *
- * 宿主没有把 `workingDirectory` 服务交给本工具（依赖面只有四个字段），
- * 所以这里按会话头取：`agent.session.header.cwd` 就是该会话的工作区，创建后不可变。
+ * 调用方的创建目录，仅供旧宿主兼容。实际归属由 hooks 从注册表重新解析。
  */
 function callerCwd(agent: unknown): string | null {
   try {
@@ -252,6 +255,20 @@ function callerCwd(agent: unknown): string | null {
   }
 }
 
+/** 0.4 的非本机执行宿主不能用异目录启动。既不静默改写请求，也不改用本机运行。 */
+function childCwd(agent: unknown, requested: unknown): string | undefined {
+  if (typeof requested !== 'string' || !requested.trim()) return undefined
+  const parent = agent as { ctx?: { get(name: string): unknown }; session?: unknown } | undefined
+  const policy = parent?.ctx?.get?.('execHostPolicy') as { currentHost(session: unknown): { kind: string } } | undefined
+  if (!policy || policy.currentHost(parent?.session).kind === 'local') return requested
+  const directory = parent?.ctx?.get('workingDirectory') as { get(session: unknown): string } | undefined
+  const cwd = directory?.get(parent?.session)
+  if (!cwd || resolvePath(cwd, requested) !== resolvePath(cwd)) {
+    throw new Error('EXEC_HOST_CWD_UNSUPPORTED: omit cwd to inherit the parent execution host and its working directory')
+  }
+  return undefined
+}
+
 /* ------------------------------------------------------------------ *
  * 执行
  * ------------------------------------------------------------------ */
@@ -269,8 +286,9 @@ function routeLabel(route: Route): string {
  */
 async function probeRoute(deps: TierToolDeps, route: Route): Promise<string | undefined> {
   const llm = deps.llm
-  if (llm === undefined || llm === null || typeof llm.resolveCallConfig !== 'function') return undefined
   try {
+    // 官方 allowedRoutes 只管模型自由点名；用户的固定档位与配置式 agentOptions 一样做可用性探测。
+    if (llm === undefined || llm === null || typeof llm.resolveCallConfig !== 'function') return undefined
     await llm.resolveCallConfig(selectionOf(route))
     return undefined
   } catch (error) {
@@ -308,13 +326,14 @@ async function startSubagent(
     provider: PROVIDER_NAME,
     delivery: 'parent',
     prompt: [{ type: 'text', text: prompt }],
-    agentOptions: selectionOf(route),
+    // 同 provider/model 也要让“跟随模型默认”清掉父级的显式 effort（宿主按对象展开合并）。
+    agentOptions: { ...selectionOf(route), reasoningEffort: route.reasoningEffort || undefined },
     parent,
     // 宿主把 signal 声明为必填；调用方没给就补一个永不中止的，语义等于「不取消」。
     signal: signal ?? new AbortController().signal,
   }
-  const cwd = args['cwd']
-  if (typeof cwd === 'string' && cwd.trim() !== '') spec['cwd'] = cwd
+  const cwd = childCwd(parent, args['cwd'])
+  if (cwd !== undefined) spec['cwd'] = cwd
   const requestedName = args['name']
   if (typeof requestedName === 'string' && requestedName.trim() !== '') spec['name'] = requestedName.trim()
 
@@ -350,14 +369,25 @@ async function runTool(
   registeredAgent: unknown,
   deps: TierToolDeps,
 ): Promise<TierToolResult> {
-  const args = (typeof rawArgs === 'object' && rawArgs !== null ? rawArgs : {}) as Record<string, unknown>
-  const tierArg = typeof args['tier'] === 'string' ? args['tier'] : ''
-
+  let tierArg = ''
   try {
+    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return errorResult('Expected a tier argument object.')
+    const proto = Object.getPrototypeOf(rawArgs)
+    if (proto !== Object.prototype && proto !== null) return errorResult('Expected plain tier arguments.')
+    const args: Record<string, string> = Object.create(null)
+    for (const key of Reflect.ownKeys(rawArgs)) {
+      if (typeof key !== 'string' || !Object.hasOwn(INPUT_FIELDS, key)) {
+        return errorResult(`Unsupported subagent_tier argument: ${String(key)}. Only tier, prompt, label, name and cwd are accepted.`)
+      }
+      const value = Object.getOwnPropertyDescriptor(rawArgs, key)?.value
+      if (typeof value !== 'string') return errorResult(`${key} must be a string.`)
+      args[key] = value
+    }
+    tierArg = args['tier'] ?? ''
     if (!isTierId(tierArg)) {
       return errorResult(`tier must be one of ${TIER_IDS.join(' / ')}; got "${tierArg}".`)
     }
-    const prompt = typeof args['prompt'] === 'string' ? args['prompt'] : ''
+    const prompt = args['prompt'] ?? ''
     if (prompt.trim() === '') return errorResult('prompt must not be empty: the subagent cannot see this conversation, so it needs a complete description.', tierArg)
 
     if (typeof deps.resolveFor !== 'function') return errorResult('pack resolution unavailable (resolveFor not injected).', tierArg)
@@ -365,7 +395,7 @@ async function runTool(
     const agent = exec?.agent ?? registeredAgent
     let resolved: ResolvedPack
     try {
-      // 只按调用方会话的目录求值：cwd 参数是子智能体的工作目录，不参与 pack 选择。
+      // 只按调用方会话的归属求值：cwd 参数是子智能体的工作目录，不参与 pack 选择。
       // 否则模型传一个别的目录就能换一套路由，面板上配的绑定对它不成立。
       resolved = await deps.resolveFor(callerCwd(agent))
     } catch (error) {
@@ -393,6 +423,7 @@ async function runTool(
       }
       let started: { childId: string; name?: string }
       try {
+        if ((exec?.signal as AbortSignal | undefined)?.aborted) return errorResult('Delegation cancelled.', tierArg)
         started = await startSubagent(deps, route, prompt, args, agent, exec?.signal)
       } catch (error) {
         warn(deps, `subagent_tier：档 ${tierArg} 用 ${routeLabel(route)} 启动失败：${String(error)}`)
@@ -468,15 +499,14 @@ async function refreshCatalog(
 /**
  * 注册到该 agent 作用域。返回 disposer；能力不足返回 `null`（不抛）。
  *
- * 注册是同步的，而 pack 解析是异步的，所以描述与 `tier` 枚举先给出厂四档表，
- * 注册后立刻异步刷新成该 agent 实际 pack 的档位。调用方应当先用 `describeTiers`
- * 判断「有没有可用档」，没有就不调用本函数——注册之后再撤销，会让已经 deny 掉
- * 官方 `subagent` 的模型两个工具都没有。
+ * hooks 传入已经求值的 pack，确保宿主在 register 时取得正确枚举，且创建期间不重复读盘。
+ * 独立调用未传快照时才异步获取目录。
  */
 export function registerTierTool(
   agent: unknown,
   deps: TierToolDeps,
   known?: TierSupport,
+  initial?: ResolvedPack,
 ): (() => void) | null {
   try {
     // 编排层在调用前已经探测过一次（它还要拿结果做降级判断）。传进来就复用，
@@ -493,9 +523,11 @@ export function registerTierTool(
       return null
     }
 
+    const catalog = initial ? catalogOf(initial) : defaultCatalog()
+    if (!catalog.length) return null
     const state: ToolState = {
-      description: renderDescription(defaultCatalog()),
-      parameters: parametersFor([...TIER_IDS]),
+      description: renderDescription(catalog),
+      parameters: parametersFor(catalog.map(item => item.id)),
     }
 
     let disposed = false
@@ -535,7 +567,7 @@ export function registerTierTool(
       return null
     }
 
-    void refreshCatalog(state, deps, agent, () => disposed)
+    if (!initial) void refreshCatalog(state, deps, agent, () => disposed)
 
     return () => {
       disposed = true

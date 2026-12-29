@@ -12,6 +12,7 @@
 import type { OpSpec, OpTable } from '../../core/index.js'
 import type { PackCommand, PromptTierPatch } from './policy.js'
 import type { PromptTierOverride, TierId, UiState } from './pack.js'
+import { validId } from './workspace.js'
 
 /** 写 `packs.json`（含 ui 段）时的草稿。 */
 export interface PacksDraft {
@@ -168,13 +169,15 @@ const BIND: ModelOpSpec = {
   files: ['bindings'],
   parse(record) {
     const cwd = record['cwd']
-    if (typeof cwd !== 'string' || cwd.trim() === '') return fieldError('cwd', '必须是非空字符串')
+    const workspaceId = record['workspaceId']
+    if (workspaceId !== undefined && !validId(workspaceId)) return fieldError('workspaceId', '必须是有效 ID')
+    if ((workspaceId === undefined || cwd !== undefined) && (typeof cwd !== 'string' || cwd.trim() === '')) return fieldError('cwd', '必须是非空字符串')
     const packId = record['packId']
     // trim 后判空：纯空白会落成永久悬空绑定，面板显示一条无法解读的「绑定失效」。
     if (packId !== null && (typeof packId !== 'string' || packId.trim() === '')) {
       return fieldError('packId', '必须是 pack id 或 null')
     }
-    return { op: 'bind', cwd, packId }
+    return { op: 'bind', ...(typeof cwd === 'string' ? { cwd } : {}), ...(workspaceId ? { workspaceId } : {}), packId }
   },
 }
 

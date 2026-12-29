@@ -68,12 +68,11 @@ export interface PackBook {
     readonly packs: Readonly<Record<string, Pack>>;
 }
 /**
- * 工作区绑定表。`bindings` 的键是 `normalizeCwd` 之后的 cwd。
- *
- * 目录清单本身不归这里管：可绑定的目录由宿主提供（开过会话的目录）。
+ * 工作区绑定表。保留 v1 的目录映射；新增 ID 映射，显式 default 遮住旧目录值。
  */
 export interface Bindings {
     readonly bindings: Readonly<Record<string, string>>;
+    readonly workspaceBindings?: Readonly<Record<string, string>>;
 }
 /**
  * 设置页的三页，顺序固定。
@@ -161,9 +160,7 @@ export declare function normalizeCwd(cwd: string | null): string | null;
 /**
  * 解析 `workspaces.json`。绑定键在读取时归一，缺失即空表。
  *
- * 早期版本这里还有一个 `extra` 数组（手动添加、不属于任何会话的目录）。那个能力已经
- * 移除：目录由宿主提供，本插件只决定绑定。旧文件里的 `extra` 读取时直接忽略，下次写盘
- * 就自然消失——不做迁移，也不为它保留任何分支。
+ * 不识别的字段不参与求值；修改时保留原文数据。归一化冲突不能靠排序决定赢家。
  */
 export declare function parseBindings(text: string | undefined, path?: string): ParseResult<Bindings>;
 /** 解析提示词覆盖文件。全部字段可选，缺省即跟随内置。 */
@@ -174,9 +171,12 @@ export declare function parsePromptOverrides(text: string | undefined, path?: st
  * pack 按 id 排序、档按 TIER_IDS 排序、两空格缩进、结尾换行：同一份配置必须序列化成
  * 同一串字节，否则每次保存都产生一次无意义的差异。`ui` 段总是写全，`default` 总是在。
  */
-export declare function serializePacks(book: PackBook, ui: UiState): string;
-/** 序列化 `workspaces.json`：绑定键排序，只写 `bindings`。 */
-export declare function serializeBindings(bindings: Bindings): string;
+export declare function serializePacks(book: PackBook, ui: UiState, previous?: {
+    text: string;
+    book: PackBook;
+}): string;
+/** 写回不相干的旧字段；目录按原键拼写保存，ID 与路径分表，互不迁移。 */
+export declare function serializeBindings(bindings: Bindings, original?: Record<string, unknown>): string;
 /**
  * 序列化提示词覆盖文件。
  *

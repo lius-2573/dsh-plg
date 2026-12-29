@@ -9,6 +9,7 @@
  * 前端只认信封；非 2xx 会让它丢掉 body，面板就只剩一句「请求失败」。
  */
 import type { PackCommand } from './policy.js';
+import { type RegistryContext } from './workspace.js';
 /** 错误码与信封同其余三个包，定义在 `src/core`（见 ADR-0007）。 */
 export type { Envelope, ErrorCode };
 import type { Envelope, ErrorCode } from '../../core/index.js';
@@ -31,13 +32,14 @@ export interface SupportView {
  * `resolve` 与 `support` 是同步的——它们只读内存里的状态与探测结果。
  */
 export interface RouteDeps {
-    loadState(cwd: string | null): Promise<unknown>;
-    applyCommands(cwd: string | null, commands: readonly PackCommand[]): Promise<unknown>;
+    context?: RegistryContext;
+    loadState(cwd: string | null, workspaceId?: string): Promise<unknown>;
+    applyCommands(cwd: string | null, commands: readonly PackCommand[], workspaceId?: string): Promise<unknown>;
     /**
      * 试算：把命令应用在内存里，返回同一份视图但不落盘、也不触发重新落地。
      * 面板的待保存改动每一步都用它渲染「改了之后会是什么样」。
      */
-    previewCommands(cwd: string | null, commands: readonly PackCommand[]): Promise<unknown>;
+    previewCommands(cwd: string | null, commands: readonly PackCommand[], workspaceId?: string): Promise<unknown>;
     resolve(state: unknown, cwd: string | null): unknown;
     /**
      * 逐键合并提示词覆盖与内置，返回生效值。
@@ -63,8 +65,7 @@ export declare function handleRead(deps: RouteDeps, body: Record<string, unknown
 /**
  * POST /api/model-pack/apply：{ cwd?, commands, dryRun? } → 同一份视图。
  *
- * 不依赖 sessionId：`bind` 自带 cwd，写入不需要先把会话解析成目录。
- * body 里的 cwd 只决定回读哪一条绑定，缺省就是全局视图。
+ * 设置页的 bind 自带 workspaceId；会话弹层额外提交 sessionId 做归属复核。
  *
  * `dryRun: true` 只把命令应用在内存里并返回同样的视图，不写盘、不重新落地。
  * 面板的待保存改动每一步都用它渲染「改了之后会是什么样」。

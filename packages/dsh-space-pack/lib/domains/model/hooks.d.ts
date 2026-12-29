@@ -1,7 +1,7 @@
 /**
  * 编排层：把三个纯模块接到宿主上（spec §6.1）。
  *
- * 这一层只做四件事：读会话身份、按 cwd 求值 pack、按固定顺序落三条副作用、
+ * 这一层只做四件事：读会话身份、按工作区归属求值 pack、按固定顺序落三条副作用、
  * 登记释放器。所有判定都不在这里——档位、描述、段文本、路由由纯模块给。
  *
  * 顺序是硬约束（spec §6.1）：**先注册工具，注册成功才 deny 官方 subagent，再注入段**。
@@ -44,7 +44,6 @@ export interface HooksOptions {
 /**
  * 装好两个监听器。
  *
- * 只订阅 `agent/created` 与 `agent/disposed`：`agent/created` 是 serial 派发，
- * 必然早于该 agent 的首次装配，不需要 `agent/pre-step` 每步重算。
+ * 新会话先 created 再 attach；同时监听工作区落盘事件，不在每步模型调用时扫盘。
  */
 export declare function installHooks(ctx: PluginContext, options?: HooksOptions): HooksHandle;

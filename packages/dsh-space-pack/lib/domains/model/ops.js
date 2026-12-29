@@ -8,6 +8,7 @@
  * `OpSpec.apply*` 是「一条命令一次」。表里只放 `parse` 与 `files`——批处理语义
  * 留在 `policy.ts` 的自由函数里，不强行套进单条命令的接口。
  */
+import { validId } from './workspace.js';
 /** 与 `pack.ts` 的 `TIER_IDS` / `PROMPT_KEYS` 逐字一致；本层刻意不 import 那份类型。 */
 const TIER_IDS = ['tier1', 'tier2', 'tier3', 'tier4'];
 const PROMPT_TIER_IDS = [...TIER_IDS];
@@ -142,14 +143,17 @@ const BIND = {
     files: ['bindings'],
     parse(record) {
         const cwd = record['cwd'];
-        if (typeof cwd !== 'string' || cwd.trim() === '')
+        const workspaceId = record['workspaceId'];
+        if (workspaceId !== undefined && !validId(workspaceId))
+            return fieldError('workspaceId', '必须是有效 ID');
+        if ((workspaceId === undefined || cwd !== undefined) && (typeof cwd !== 'string' || cwd.trim() === ''))
             return fieldError('cwd', '必须是非空字符串');
         const packId = record['packId'];
         // trim 后判空：纯空白会落成永久悬空绑定，面板显示一条无法解读的「绑定失效」。
         if (packId !== null && (typeof packId !== 'string' || packId.trim() === '')) {
             return fieldError('packId', '必须是 pack id 或 null');
         }
-        return { op: 'bind', cwd, packId };
+        return { op: 'bind', ...(typeof cwd === 'string' ? { cwd } : {}), ...(workspaceId ? { workspaceId } : {}), packId };
     },
 };
 const SHOW_CHIP = {

@@ -4,9 +4,7 @@
  * 骨架在 `src/core` 的 `registerSpaceCommand`。本域的 pack 只有会话路由与
  * 至多四档，摘要按「会话路由 / 档位数」说。
  *
- * 与其他三个域不同，绑定**不改变当前会话的模型**：路由在会话创建时写进会话日志。
- * 写后要做的是同步进程级默认模型、并刷新空白会话的模型位，所以结果文本必须如实
- * 说明「新会话生效」。
+ * 绑定只更新委派与空白会话的模型，不改进程默认或已有轮次的会话模型。
  */
 import { type BindDomain } from '../../core/index.js';
 import { type PackPathOptions } from './policy.js';

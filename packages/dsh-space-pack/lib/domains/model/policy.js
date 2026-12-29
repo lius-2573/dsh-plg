@@ -144,22 +144,21 @@ function buildState(cwd, packsText, promptsText, workspacesText, options = {}) {
     const bindingsParsed = bindingsFromText(workspacesText, workspacesPath(options));
     warnings.push(...bindingsParsed.warnings);
     const bindings = bindingsParsed.bindings;
+    return scopedState({ packs: loaded.book, ui: loaded.ui, bindings, defaultFromFile: loaded.defaultFromFile,
+        prompts: promptsParsed.value, warnings }, cwd, options.workspaceId);
+}
+/** 同一次工作区变更只读一份全局文件快照。切换时必须重新求值，不按 cwd 缓存结果。 */
+export function scopedState(state, cwd, id) {
+    const { bindings } = state;
     const cwdKey = normalizeCwd(cwd);
-    const binding = cwdKey === null ? null : (bindings.bindings[cwdKey] ?? null);
+    const ids = bindings.workspaceBindings;
+    const explicit = id !== undefined && ids && Object.hasOwn(ids, id) ? ids[id] : undefined;
+    const binding = explicit === DEFAULT_PACK_ID ? null : explicit ??
+        (cwdKey !== null && Object.hasOwn(bindings.bindings, cwdKey) ? bindings.bindings[cwdKey] ?? null : null);
     // 绑定悬空（指向已删的 pack，或原型链上的名字）一律回落 default。判定收在 core：
     // 这里此前直接下标取 `packs[binding]`，绑到 `toString` 时拿到的是一张函数。
-    const bound = resolveBound(loaded.book.packs, binding, DEFAULT_PACK_ID);
-    return {
-        packs: loaded.book,
-        ui: loaded.ui,
-        bindings,
-        binding,
-        packId: bound.id,
-        pack: bound.pack,
-        defaultFromFile: loaded.defaultFromFile,
-        prompts: promptsParsed.value,
-        warnings,
-    };
+    const bound = resolveBound(state.packs.packs, binding, DEFAULT_PACK_ID);
+    return { ...state, binding, packId: bound.id, pack: bound.pack };
 }
 /**
  * 求值链：工作区绑定的 pack → `packs.default` → 出厂内置。
@@ -375,7 +374,7 @@ function applyToPacks(current, commands, seed, warnings) {
                 if (pack === null)
                     break;
                 // default 的显示名固定：它不可改名，整体替换也不能把它改掉。
-                writePack(packs, id, id === DEFAULT_PACK_ID ? { ...pack, name: DEFAULT_PACK.name } : pack);
+                writePack(packs, id, id === DEFAULT_PACK_ID ? { ...pack, name: packs[id]?.name ?? DEFAULT_PACK.name } : pack);
                 break;
             }
             case 'packSession': {
@@ -425,7 +424,7 @@ function applyToPacks(current, commands, seed, warnings) {
                 break;
         }
     }
-    return serializePacks({ packs }, ui);
+    return serializePacks({ packs }, ui, current === undefined ? undefined : { text: current, book });
 }
 /**
  * 一个提示词字段的三态补丁。
@@ -520,16 +519,17 @@ function applyToPrompts(current, commands, seed, warnings) {
     });
 }
 function applyToBindings(current, commands, seed, warnings) {
-    let base;
-    if (current === undefined) {
-        base = seed;
-    }
-    else {
-        const parsed = parseBindings(current);
-        base = parsed.value;
-        warnings.push(...parsed.warnings);
-    }
-    const bindings = { ...base.bindings };
+    // 对原始表做定点修改；不把读时归一化、丢弃坏值的降级视图整份写回。
+    const original = !current?.trim() ? {} : JSON.parse(current);
+    const table = (field) => {
+        const value = original[field] ?? (current === undefined ? seed[field] : undefined);
+        if (field in original && (typeof value !== 'object' || value === null || Array.isArray(value))) {
+            throw new Error(`${field} 不是对象，拒绝覆盖`);
+        }
+        return Object.assign(Object.create(null), value);
+    };
+    const bindings = table('bindings');
+    const workspaceBindings = table('workspaceBindings');
     let changed = false;
     for (const command of commands) {
         if (command.op === 'deletePack') {
@@ -541,31 +541,50 @@ function applyToBindings(current, commands, seed, warnings) {
                     changed = true;
                 }
             }
+            for (const [id, packId] of Object.entries(workspaceBindings)) {
+                if (packId === command.packId) {
+                    workspaceBindings[id] = DEFAULT_PACK_ID;
+                    changed = true;
+                }
+            }
             continue;
         }
         if (command.op !== 'bind')
             continue;
-        const key = normalizeCwd(command.cwd);
-        if (key === null) {
-            warnings.push('绑定的工作目录不能为空');
-            continue;
-        }
-        if (command.packId === null || command.packId === DEFAULT_PACK_ID) {
-            // 显式绑到 default 与解除绑定等价，落盘时不留冗余键。
-            if (bindings[key] !== undefined) {
-                delete bindings[key];
+        if (command.workspaceId !== undefined) {
+            // 解绑不是删旧目录。显式 default 还要挡住将来同目录从多变一时重新激活的旧键。
+            const next = command.packId ?? DEFAULT_PACK_ID;
+            if (workspaceBindings[command.workspaceId] !== next) {
+                workspaceBindings[command.workspaceId] = next;
                 changed = true;
             }
             continue;
         }
-        if (bindings[key] !== command.packId) {
-            bindings[key] = command.packId;
+        const key = normalizeCwd(command.cwd ?? null);
+        if (key === null) {
+            warnings.push('绑定的工作目录不能为空');
+            continue;
+        }
+        const matches = Object.keys(bindings).filter(candidate => normalizeCwd(candidate) === key);
+        if (matches.length > 1)
+            throw new Error(`目录「${key}」存在多个旧键，拒绝覆盖`);
+        const actual = matches[0] ?? key;
+        if (command.packId === null || command.packId === DEFAULT_PACK_ID) {
+            // 显式绑到 default 与解除绑定等价，落盘时不留冗余键。
+            if (bindings[actual] !== undefined) {
+                delete bindings[actual];
+                changed = true;
+            }
+            continue;
+        }
+        if (bindings[actual] !== command.packId) {
+            bindings[actual] = command.packId;
             changed = true;
         }
     }
     // 没有实际变化就不创建文件：workspaces.json 一旦存在，旧工作区层的兼容读
     // 就会关闭，凭空建空文件等于丢掉旧配置。
-    return changed ? serializeBindings({ bindings }) : null;
+    return changed ? serializeBindings({ bindings, ...(Object.keys(workspaceBindings).length ? { workspaceBindings } : {}) }, original) : null;
 }
 /**
  * 这批命令会碰到哪些文件。
@@ -605,7 +624,7 @@ export async function applyCommands(cwd, commands, options = {}) {
             written = false;
         }
     }
-    if (plan.bindings) {
+    if (plan.bindings && written) {
         const seed = await loadBindings(options);
         if (!(await writeFileSafely(workspacesPath(options), (current) => applyToBindings(current, commands, seed.bindings, warnings), warnings))) {
             written = false;

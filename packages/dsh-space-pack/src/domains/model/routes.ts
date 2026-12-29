@@ -9,9 +9,11 @@
  * 前端只认信封；非 2xx 会让它丢掉 body，面板就只剩一句「请求失败」。
  */
 
-import { parseCommands as parseCommandsTable } from '../../core/index.js'
+import { parseCommands as parseCommandsTable, resolveSession } from '../../core/index.js'
 import type { PackCommand } from './policy.js'
 import { OPS } from './ops.js'
+import { normalizeCwd } from './pack.js'
+import { validId, workspaceIndex, type RegistryContext, type WorkspaceScope } from './workspace.js'
 
 /** 错误码与信封同其余三个包，定义在 `src/core`（见 ADR-0007）。 */
 export type { Envelope, ErrorCode }
@@ -37,13 +39,14 @@ export interface SupportView {
  * `resolve` 与 `support` 是同步的——它们只读内存里的状态与探测结果。
  */
 export interface RouteDeps {
-  loadState(cwd: string | null): Promise<unknown>
-  applyCommands(cwd: string | null, commands: readonly PackCommand[]): Promise<unknown>
+  context?: RegistryContext
+  loadState(cwd: string | null, workspaceId?: string): Promise<unknown>
+  applyCommands(cwd: string | null, commands: readonly PackCommand[], workspaceId?: string): Promise<unknown>
   /**
    * 试算：把命令应用在内存里，返回同一份视图但不落盘、也不触发重新落地。
    * 面板的待保存改动每一步都用它渲染「改了之后会是什么样」。
    */
-  previewCommands(cwd: string | null, commands: readonly PackCommand[]): Promise<unknown>
+  previewCommands(cwd: string | null, commands: readonly PackCommand[], workspaceId?: string): Promise<unknown>
   resolve(state: unknown, cwd: string | null): unknown
   /**
    * 逐键合并提示词覆盖与内置，返回生效值。
@@ -155,21 +158,58 @@ function buildData(deps: RouteDeps, cwd: string | null, state: unknown): PanelDa
 }
 
 /**
- * 视图构造函数：`policy` 给出来时按它渲染（试算视图），否则现读一份。
- *
- * 探测结果与上一次失败始终取真实运行时——试算不改变它们，也不该让人以为变了。
+ * ID 绑定、会话弹层、旧客户端使用同一份工作区快照。先检查整批，再试算/落盘。
+ * 显式 sessionId 不能用另一会话或前端猜测的目录替代；防止弹层打开后移动会话误写。
  */
-async function buildView(deps: RouteDeps, cwd: string | null, policy?: unknown): Promise<Envelope> {
-  const state = policy === undefined ? await deps.loadState(cwd) : policy
-  return { ok: true, value: buildData(deps, cwd, state) }
+async function request(deps: RouteDeps, body: Record<string, unknown> | null, commands?: readonly PackCommand[]): Promise<Envelope> {
+  const cwdResult = readCwd(body)
+  if (!cwdResult.ok) return badRequest(cwdResult.message)
+  const sessionId = body?.['sessionId']
+  const workspaceId = body?.['workspaceId']
+  if (sessionId !== undefined && !validId(sessionId)) return badRequest('sessionId 必须是有效 ID')
+  if (workspaceId !== undefined && !validId(workspaceId)) return badRequest('workspaceId 必须是有效 ID')
+  let cwd = cwdResult.cwd
+  if (sessionId !== undefined && deps.context) {
+    const ctx = deps.context
+    const session = await resolveSession({ get: key => ctx.get(key), logger: deps.logger, label: 'model-pack' }, sessionId)
+    if (!session) return { ok: false, error: { code: 'unknown-session', message: '未知会话：' + sessionId } }
+    cwd = session.cwd
+  }
+  const index = workspaceIndex(deps.context)
+  const target = (id: string | undefined, path: string | null): WorkspaceScope | undefined => {
+    if (id === undefined) return index.byDirectory(path)
+    const row = index.byId(id)
+    if (!row || (path !== null && normalizeCwd(path) !== normalizeCwd(row.cwd))) return undefined
+    return row
+  }
+  const scope = sessionId !== undefined ? index.bySession(sessionId, cwd) : target(workspaceId, cwd)
+  if (!scope || (workspaceId !== undefined && scope.workspaceId !== workspaceId)) return badRequest('工作区已变更，请刷新后重试')
+  const checked: PackCommand[] = []
+  for (const command of commands ?? []) {
+    if (command.op !== 'bind') { checked.push(command); continue }
+    const row = target(command.workspaceId, command.cwd ?? null)
+    if (!row || (!row.workspaceId && !row.legacyCwd)) return badRequest('工作区不存在或目录不唯一，请按工作区 ID 绑定')
+    if (sessionId !== undefined && (scope.workspaceId !== row.workspaceId || (!row.workspaceId && scope.legacyCwd !== row.legacyCwd))) {
+      return badRequest('会话已不属于这个工作区，请重新打开面板')
+    }
+    checked.push(row.workspaceId ? { op: 'bind', workspaceId: row.workspaceId, packId: command.packId } : command)
+  }
+  const dryRun = body?.['dryRun'] === true
+  const state = commands === undefined ? await deps.loadState(scope.legacyCwd, scope.workspaceId)
+    : dryRun ? await deps.previewCommands(scope.legacyCwd, checked, scope.workspaceId)
+      : await deps.applyCommands(scope.legacyCwd, checked, scope.workspaceId)
+  if (!dryRun && (state as { written?: boolean }).written === false) {
+    const detail = (state as { warnings?: readonly string[] }).warnings?.join('；') ?? ''
+    return { ok: false, error: { code: 'internal', message: '写入模型配置失败：' + (detail || '未知原因') } }
+  }
+  return { ok: true, value: { ...buildData(deps, scope.cwd, state), workspace: scope,
+    ...(sessionId === undefined && index.rows ? { workspaces: index.rows } : {}) } }
 }
 
 /** POST /api/model-pack/read：{ cwd? } → 状态 + 求值结果 + 探测 + 上一次失败原因。 */
 export async function handleRead(deps: RouteDeps, body: Record<string, unknown> | null): Promise<Envelope> {
   try {
-    const cwdResult = readCwd(body)
-    if (!cwdResult.ok) return badRequest(cwdResult.message)
-    return await buildView(deps, cwdResult.cwd)
+    return await request(deps, body)
   } catch (error) {
     return internal(deps, '读取模型配置', error)
   }
@@ -178,8 +218,7 @@ export async function handleRead(deps: RouteDeps, body: Record<string, unknown> 
 /**
  * POST /api/model-pack/apply：{ cwd?, commands, dryRun? } → 同一份视图。
  *
- * 不依赖 sessionId：`bind` 自带 cwd，写入不需要先把会话解析成目录。
- * body 里的 cwd 只决定回读哪一条绑定，缺省就是全局视图。
+ * 设置页的 bind 自带 workspaceId；会话弹层额外提交 sessionId 做归属复核。
  *
  * `dryRun: true` 只把命令应用在内存里并返回同样的视图，不写盘、不重新落地。
  * 面板的待保存改动每一步都用它渲染「改了之后会是什么样」。
@@ -188,27 +227,7 @@ export async function handleApply(deps: RouteDeps, body: Record<string, unknown>
   try {
     const parsed = parseCommandsTable<PackCommand>(body?.['commands'], OPS)
     if (!parsed.ok) return badRequest(parsed.message)
-    const dryRun = body?.['dryRun'] === true
-
-    const cwdResult = readCwd(body)
-    if (!cwdResult.ok) return badRequest(cwdResult.message)
-    const cwd = cwdResult.cwd
-
-    // 两条路径的返回值都是完整状态（含本次命令产生的 warning），不再单独 loadState：
-    // 那样会丢掉「默认 pack 不可删除，已忽略」这类说明。
-    const state = dryRun
-      ? await deps.previewCommands(cwd, parsed.commands)
-      : await deps.applyCommands(cwd, parsed.commands)
-    // 写盘失败必须回错误信封：客户端不读 warnings，回 ok 等于告诉用户「保存成功」。
-    const written = (state as { written?: boolean }).written
-    if (!dryRun && written === false) {
-      const detail = (state as { warnings?: readonly string[] }).warnings?.join('；') ?? ''
-      return {
-        ok: false,
-        error: { code: 'internal', message: '写入模型配置失败：' + (detail === '' ? '未知原因' : detail) },
-      }
-    }
-    return await buildView(deps, cwd, state)
+    return await request(deps, body, parsed.commands)
   } catch (error) {
     return internal(deps, '写入模型配置', error)
   }

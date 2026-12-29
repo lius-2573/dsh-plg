@@ -21,4 +21,4 @@ export interface DomainSummary {
 /**
  * 汇总已挂载域（当前仅 model 域）。
  */
-export declare function summarize(cwd: string, enabled: (id: DomainId) => boolean): Promise<DomainSummary[]>;
+export declare function summarize(cwd: string | null, enabled: (id: DomainId) => boolean, workspaceId?: string): Promise<DomainSummary[]>;

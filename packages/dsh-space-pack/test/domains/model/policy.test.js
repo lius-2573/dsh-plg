@@ -575,10 +575,10 @@ test('兼容：旧 workspaces.json 里的 extra 被忽略，且不产生 warning
   assert.deepEqual(state.warnings, [])
   assert.equal(resolve(state, cwd).id, 'standard')
 
-  // 下一次写盘自然清掉旧字段：不做迁移，也不为它保留一条写入分支。
+  // 不消费旧字段也不能主动删掉。
   await applyCommands(null, [{ op: 'bind', cwd, packId: null }], { home })
   const written = await readWorkspaces(home)
-  assert.equal('extra' in written, false)
+  assert.deepEqual(written.extra, [normalizeCwd(cwd), 'C:\\work\\gone'])
   assert.deepEqual(written.bindings, {})
 })
 

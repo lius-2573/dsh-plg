@@ -1,84 +1,23 @@
 # @dreanzy/dsh-space-pack
 
-> **Fork 说明（`lius-2573/dsh-plg` · `0.3.0-model.1`）**：本分支面向 **DSH `0.3.x`** 做了兼容适配（迁移前端模型目录到 `remote.models.catalog()` 与 `remote.$on` 事件，更新宿主引擎与依赖范围，并预编译 `lib/` 与 `client/client.js` 入库以便直接通过 Git 子目录或 tarball 免脚本安装），且**仅挂载 `model` 域**（不加载 `skill` / `mcp` / `plugin` 三域，移除 `@modelcontextprotocol/sdk` 与 `zod` 运行时依赖）。原有 `$DSH_HOME/packs/model/` 配置路径与包名保持不变。
+> **Fork `lius-2573/dsh-plg` · `0.4.0-model.1`**：仅装配 `model` 域，兼容目标为 DSH `0.3.0-rc.4` 与 `0.4.0-rc.1`。前端和服务端均已预编译。本分支不装配技能、MCP 和插件管理。
 
-把**模型、技能、MCP、插件**四个域的 pack 策略装进一个插件：一个设置页分区、一枚输入栏 chip、一条绑定命令（`/sp`）。
+在设置 → **Space Pack** 编辑会话模型、推理强度、最多四档子代理路由及其备选。工作区页和输入栏入口都可切换绑定；`/sp model` 列名册，`/sp model <名称>` 绑定，`/sp model default` 恢复默认。
 
-合并前它们是四个独立的包（`@dreanzy/dsh-model-pack` / `@dreanzy/dsh-skill-pack` / `@dreanzy/dsh-mcp-pack` / `@dreanzy/dsh-plugin-pack`）。四个包做的是同一件事的四个切面——按工作区把某个领域的可见性交给一张具名策略表。装齐之后设置页侧栏有四行、输入栏有四枚 chip，于是合成一个。决定与取舍见仓库的 [ADR-0023](../../docs/adr/0023-merge-four-packs-into-space-pack.md)。
+## 兼容与升级
 
-## 三个词
+配置仍在 `$DSH_HOME/packs/model/`：`packs.json`（含可编辑的 `default`）、`prompts.json`、`workspaces.json`。域开关保存在 `$DSH_HOME/packs/space/settings.json`。升级或回退前备份这些文件。**不在启动、试算或普通绑定时写宿主默认模型**；启用模型域时，只有明确更改 `default` 的会话路由才会同步进程默认值。已开始轮次的会话保留主模型。
 
-- **Space Pack**：本包。一条 entry、一个版本、同装同卸。
-- **域（domain）**：模型、技能、MCP、插件四者之一。名册、求值链、配置与启停都以域为单位。
-- **pack**：域内那张具名策略表，按工作区绑定。四个域各有一套 pack 名册，互不可见。
-
-## 安装
-
-```
-dsh plugin add @dreanzy/dsh-space-pack
-```
-
-从源码安装：`dsh plugin add "github:dreanzy/dsh-plg#<sha>&path:/packages/dsh-space-pack"`（会触发 `prepare` 构建服务端；客户端产物已入库）。
-
-## 设置页
-
-设置 → **Space Pack**。顶部四个 tab，顺序是「启用的域优先，组内 模型 > 技能 > MCP > 插件」，默认选中第一个。每个 tab 里就是原来那个域的一整页（分包 / 开关 / 工作区）。
-
-**关闭的域仍然可以点开配置**，只是不生效：关掉的是生效面（提示词段、工具、拦截，以及该域的 `/sp` 子命令），不是配置面。
-
-## chip
-
-输入栏右侧只有一枚 chip，文本按域拼：
-
-- 某个域的 pack 是 `default` → 那一段省略；
-- 某个域被关掉 → 那一段省略；
-- 全默认 → 显示 `Space Pack`。
-
-例：`🅼模型pack|🅢技能pack|🅲mcp pack|🅿插件pack`（字母是 emoji 负圈大写；字体不齐时按系统字形渲染）。点开是四域当前绑定的只读清单。
-
-## 域开关
-
-落在 `$DSH_HOME/packs/space/settings.json`：
+`workspaces.json` 仍为 v1，新增 `workspaceBindings`，不批量迁移或删掉旧 `bindings`：
 
 ```json
-{ "version": 1, "domains": { "model": true, "skill": true, "mcp": true, "plugin": true } }
+{ "version": 1, "bindings": { "/example": "p1" }, "workspaceBindings": { "id-a": "p2", "id-b": "default" } }
 ```
 
-作用域是**整台机器**（不按 profile、不按工作区）：插件是否启用是机器级概念。文件缺席时四个域全开；坏 JSON 不会被覆盖写，只降级为全开。
+- ID 优先。显式默认和失效 ID 均回落到 `default`，不穿透到目录。0.4 未挂接会话不猜工作区；同目录多个工作区、主目录不可确认、会话跨目录移入时均不继承旧目录值。旧版只有目录的宿主保留原读写行为。原插件不认识新字段，降级后不要用旧插件写绑定表。
+- 只有配置了档位且宿主支持 `spawn` 时才注册 `subagent_tier`，再尝试屏蔽普通 `subagent`；`subagent_fork` 保留。子任务按父会话归属选档，`cwd` 不参与选模。仅在启动前探测失败时切备选，启动失败不重派。远程执行宿主请省略 `cwd`。
+- **固定档位和自由点名是两套配置**。用户保存的档位决定首选、备选与推理强度，独立于宿主自由选模的 `allowedModels`。请仅配置允许该工作区委派的路由。`subagent_tier` 只接受 `tier`、`prompt` 以及可选的 `label`、`name`、`cwd`，拒绝传入模型、推理强度、`agentOptions`、`channel` 等覆盖项。插件不读写自由选模白名单，普通选模仍由宿主控制。
 
-## 命令
+## 验证
 
-一条 `/sp`，域名做参数。四个域：`mcp`、`skill`、`model`、`plugin`。
-
-| 输入 | 行为 |
-| --- | --- |
-| `/sp` | 打印四个域各自的当前 pack |
-| `/sp <域>` | 列出该域可见的 pack（带覆盖摘要） |
-| `/sp <域> <pack 名>` | 把当前工作区绑到该 pack |
-| `/sp <域> default` | 解绑 |
-
-域被关掉时命令仍可用，但对该域的绑定会拒绝并指向设置页。
-
-## 落盘
-
-四域的配置**沿用合并前的路径，一个字都没改**：
-
-```
-$DSH_HOME/packs/model/     packs.json  prompts.json  workspaces.json
-$DSH_HOME/packs/skill/     packs.json  groups.json   workspaces.json
-$DSH_HOME/packs/mcp/       packs.json  groups.json   workspaces.json
-$DSH_HOME/packs/plugin/    packs.json  groups.json   workspaces.json
-```
-
-因此从旧四包升级不需要迁移配置。
-
-## 从旧四包迁移
-
-1. 卸载旧包：`dsh plugin remove @dreanzy/dsh-model-pack @dreanzy/dsh-skill-pack @dreanzy/dsh-mcp-pack @dreanzy/dsh-plugin-pack`；
-2. 安装本包。
-
-旧包与新包**不要同装**：会出现五个设置页分区与五枚 chip，命令名也会撞。旧包已 `npm deprecate`，仓库里的旧包目录已删除（ADR-0024）；registry 上的 0.4.0 仍可安装。
-
-## 状态
-
-**0.x**：合并后的接口尚未冻结，0.2 可能调整形态（域开关的字段、chip 的省略规则）。按稳定版接线的人请先钉版本。
+在本包目录运行 `pnpm typecheck && pnpm test && pnpm build && pnpm e2e`。包级 e2e 用临时 HOME 和 DSH_HOME、合成注册表与模型，直接调用实际注册的 HTTP 处理器，不启动服务、不读取凭据。不能替代双版本真实宿主的安装和联调。

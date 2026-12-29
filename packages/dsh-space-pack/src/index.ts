@@ -24,6 +24,7 @@ import {
 } from './core/index.js'
 import type { DomainOptions } from './domain.js'
 import * as model from './domains/model/index.js'
+import { workspaceIndex } from './domains/model/workspace.js'
 import { createGate } from './gate.js'
 import { DOMAIN_IDS, type DomainId } from './settings.js'
 import { MOUNTED_DOMAIN_IDS, summarize } from './summary.js'
@@ -149,8 +150,9 @@ export function apply(ctx: unknown): void {
           if (resolved === null) {
             return { ok: false, error: { code: 'unknown-session', message: '未知会话：' + sessionId } } satisfies Envelope<unknown>
           }
-          const domains = await summarize(resolved.cwd, domainEnabled)
-          return { ok: true, value: { domains, settings: gate.settings() } } satisfies Envelope<unknown>
+          const workspace = workspaceIndex(context).bySession(sessionId, resolved.cwd)
+          const domains = await summarize(workspace.legacyCwd, domainEnabled, workspace.workspaceId)
+          return { ok: true, value: { workspace, domains, settings: gate.settings() } } satisfies Envelope<unknown>
         },
         apply: async (body) => {
           const raw = body === null ? null : body['domains']

@@ -25,9 +25,9 @@ export interface DomainSummary {
 
 type Row = Omit<DomainSummary, 'id' | 'enabled'>
 
-async function rowOf(id: DomainId, cwd: string): Promise<Row> {
+async function rowOf(id: DomainId, cwd: string | null, workspaceId?: string): Promise<Row> {
   if (id === 'model') {
-    const state = await loadModel(cwd)
+    const state = await loadModel(cwd, { workspaceId })
     const resolved = resolveModel(state, cwd)
     return { binding: state.binding, packId: resolved.id, packName: resolved.pack.name }
   }
@@ -37,12 +37,12 @@ async function rowOf(id: DomainId, cwd: string): Promise<Row> {
 /**
  * 汇总已挂载域（当前仅 model 域）。
  */
-export async function summarize(cwd: string, enabled: (id: DomainId) => boolean): Promise<DomainSummary[]> {
+export async function summarize(cwd: string | null, enabled: (id: DomainId) => boolean, workspaceId?: string): Promise<DomainSummary[]> {
   const rows: DomainSummary[] = []
   for (const id of MOUNTED_DOMAIN_IDS) {
     const on = enabled(id)
     try {
-      rows.push({ id, enabled: on, ...(await rowOf(id, cwd)) })
+      rows.push({ id, enabled: on, ...(await rowOf(id, cwd, workspaceId)) })
     } catch {
       rows.push({ id, enabled: on, binding: null, packId: 'default', packName: '默认' })
     }

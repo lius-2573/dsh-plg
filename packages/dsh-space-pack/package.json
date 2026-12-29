@@ -1,7 +1,7 @@
 {
   "name": "@dreanzy/dsh-space-pack",
-  "version": "0.3.0-model.1",
-  "description": "Space Pack（DSH 0.3.x 适配版，仅挂载 model 域）：一个设置页、一枚 chip、一条 /sp 绑定命令。",
+  "version": "0.4.0-model.1",
+  "description": "Space Pack（DSH 0.3 / 0.4，model 域）：工作区模型绑定、分档委派与 /sp 命令。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -43,7 +43,7 @@
   "sideEffects": false,
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0 || 0.4.0-rc.1"
   },
   "dsh": {
     "spaceDomains": [
@@ -69,12 +69,13 @@
     "build": "tsc -p tsconfig.json && node ../../scripts/build-client.mjs dsh-space-pack",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build:client": "node ../../scripts/build-client.mjs dsh-space-pack",
+    "e2e": "node ../../scripts/e2e-model.mjs",
     "test": "tsc -p tsconfig.json && node ../../scripts/build-client.mjs dsh-space-pack && node --test --test-isolation=none test/settings.test.js test/gate.test.js test/summary.test.js test/shell.test.js test/core/*.test.js test/domains/model/*.test.js",
     "prepublishOnly": "pnpm run test"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-atomic-write": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.1"
+    "@deepseek-ai/dsh-atomic-write": "^0.3.0-rc.1 || 0.4.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.1 || 0.4.0-rc.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

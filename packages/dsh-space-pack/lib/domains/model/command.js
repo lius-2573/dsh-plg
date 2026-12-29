@@ -4,13 +4,12 @@
  * 骨架在 `src/core` 的 `registerSpaceCommand`。本域的 pack 只有会话路由与
  * 至多四档，摘要按「会话路由 / 档位数」说。
  *
- * 与其他三个域不同，绑定**不改变当前会话的模型**：路由在会话创建时写进会话日志。
- * 写后要做的是同步进程级默认模型、并刷新空白会话的模型位，所以结果文本必须如实
- * 说明「新会话生效」。
+ * 绑定只更新委派与空白会话的模型，不改进程默认或已有轮次的会话模型。
  */
 import { summarizeNames } from '../../core/index.js';
 import { DEFAULT_PACK, DEFAULT_PACK_ID } from './pack.js';
 import { applyCommands, loadState } from './policy.js';
+import { workspaceIndex } from './workspace.js';
 /** 一张 pack 相对 default 改了多少：会话路由与档位分开数。 */
 function summaryOf(pack, base) {
     const parts = [];
@@ -60,15 +59,27 @@ async function viewOf(cwd, options) {
  * 钉在临时目录上，不必改全局环境变量——这个包的其它用例在同进程里断言 `DSH_HOME`。
  */
 export function bindDomain(context, reapply, options = {}) {
+    const scopeOf = (cwd, sessionId) => {
+        const index = workspaceIndex(context);
+        return sessionId ? index.bySession(sessionId, cwd) : index.byDirectory(cwd);
+    };
     return {
         id: 'model',
-        note: '当前会话的模型不变，新会话生效。',
-        view: (cwd) => viewOf(cwd, options),
-        apply: async (cwd, packId) => {
-            const state = await applyCommands(cwd, [{ op: 'bind', cwd, packId }], options);
-            // 不等写后动作：命令只回一行文本，让用户为「重新落地」的耗时买单不值得。
-            // 失败只 warn —— 策略已经写进盘里，落地会在下一次清单变化时补上。
-            void reapply().catch((thrown) => {
+        note: '主模型对空白和新会话生效，已有轮次的会话只更新委派档位。',
+        view: async (cwd, sessionId) => {
+            const scope = scopeOf(cwd, sessionId);
+            const view = await viewOf(scope.legacyCwd, { ...options, workspaceId: scope.workspaceId });
+            return scope.workspaceId ? { ...view, workspaceLabel: [scope.title, scope.cwd, scope.workspaceId].filter(Boolean).join(' · ') } : view;
+        },
+        apply: async (cwd, packId, sessionId) => {
+            const scope = scopeOf(cwd, sessionId);
+            if (!scope.workspaceId && !scope.legacyCwd)
+                throw new Error('工作区不明，拒绝按目录猜测');
+            const state = await applyCommands(scope.legacyCwd, [{ op: 'bind', cwd, workspaceId: scope.workspaceId, packId }], options);
+            if (!state.written)
+                throw new Error(state.warnings.join('；'));
+            // 回读前更新 live 视图，避免下一次委派仍拿到旧枚举。
+            await reapply().catch((thrown) => {
                 context.logger.warn(`model-pack: 命令绑定后重新落地失败（策略已写入）：${String(thrown)}`);
             });
             return { warnings: state.warnings };

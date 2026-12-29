@@ -100,6 +100,7 @@ test('待保存键覆盖每一类可覆盖命令', () => {
     [{ op: 'renamePack', packId: 'p1' }, 'renamePack:p1'],
     // Windows 下 normalizeCwd 转小写：这条分支以前在沙箱里永远走不到。
     [{ op: 'bind', cwd: 'C:/w' }, 'bind:c:/w'],
+    [{ op: 'bind', workspaceId: 'Workspace-A', cwd: 'C:/w' }, 'bind-id:Workspace-A'],
     // ADR-0006 记的差异：提示词补丁每条只带自己那几个键，按单键去重会丢键。
     [{ op: 'putPrompts' }, null],
     // 复制与新建同类：每条都是独立一次决定，没有可覆盖的目标。
@@ -109,10 +110,25 @@ test('待保存键覆盖每一类可覆盖命令', () => {
     assert.equal(pendingKey(command), expected)
     // bind 是唯一例外：客户端按归一化后的 cwd 算键（渲染处也按它查），服务端按原值
     // 算（归一化发生在落盘时）。其余 op 两边必须逐字相同，否则同一格改动不会被去重。
-    if (command.op === 'bind') continue
+    if (command.op === 'bind' && !command.workspaceId) continue
     assert.equal(pendingKeyOf(command), expected, '服务端规则与客户端漂移了：' + String(command.op))
   }
   assert.equal(pendingKey({ op: 'unknown-op' }), null, '可覆盖之外的命令不落格')
+})
+
+test('工作区页以 ID 分行，保留同目录不同绑定，队列只合并同一 ID', () => {
+  const { workspaceRows, pendingKey, createQueue } = loadClient(CLIENT).__internals.model
+  const rows = workspaceRows({
+    state: { bindings: { bindings: { '/shared': 'legacy' }, workspaceBindings: { a: 'p1' } } },
+    workspaces: ['a', 'b'].map(workspaceId => ({ workspaceId, cwd: '/shared', legacyCwd: null })),
+  }, ['/shared'])
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].binding, 'p1')
+  assert.equal(rows[1].binding, null)
+  assert.notEqual(rows[0].label, rows[1].label)
+  const queue = createQueue(pendingKey)
+  for (const workspaceId of ['a', 'b', 'a']) queue.push({ op: 'bind', workspaceId, cwd: '/shared' })
+  assert.equal(queue.count, 2)
 })
 
 test('待保存键在非 Windows 平台不转小写', () => {
@@ -193,8 +209,8 @@ test('工作区清单按路径排序，当前目录按会话解析', async () =>
   assert.equal(listing.cwds.join(','), 'C:/Users/Ann,D:/work/Alpha,D:/work/Zeta')
   // 当前目录按 sessionId 取：既不读清单第一项，也不跟着最近更新走。
   assert.equal(listing.currentCwd, 'D:/work/Zeta')
-  // 会话不在清单里时才退回最近更新的根会话。
-  assert.equal((await listWorkspaces(host, 'missing')).currentCwd, 'C:/Users/Ann')
+  // 丢失会话不能退到最近更新的别的工作区。
+  assert.equal((await listWorkspaces(host, 'missing')).currentCwd, null)
 })
 
 test('已删除的工作区不再出现在清单里，当前目录仍照实解析', async () => {

@@ -208,6 +208,8 @@
 
     /** chip 渲染时把会话 id 记下来：弹层挂在另一棵 DOM 上，拿不到 chip 的 props。 */
     let spaceSessionId = ''
+    let spaceRevision = 0
+    const readSpaceRevision = () => spaceRevision
 
     /** 有「在输入框右侧显示入口」开关的已挂载域。当前仅挂载 model，model 只受域开关控制。 */
     const CHIP_SWITCH_DOMAINS = []
@@ -292,10 +294,16 @@
       const muted = useSyncExternalStore(subscribeSpaceChipMuted, readSpaceChipMuted, readSpaceChipMuted)
       const sessionId = props && typeof props.sessionId === 'string' ? props.sessionId : ''
       const open = useSyncExternalStore(subscribeSpaceChip, readSpaceChip, readSpaceChip)
+      const revision = useSyncExternalStore(subscribeSpaceChip, readSpaceRevision, readSpaceRevision)
       const [domains, setDomains] = useState(null)
 
       useEffect(() => {
-        spaceSessionId = sessionId
+        if (spaceSessionId !== sessionId) {
+          if (spaceChipOpen) setSpaceChip(false)
+          spaceSessionId = sessionId
+          setDomains(null)
+          __D_model.focusSession(sessionId)
+        }
         if (sessionId === '') {
           setDomains([])
           return undefined
@@ -312,9 +320,9 @@
         return () => {
           alive = false
         }
-      }, [sessionId])
+      }, [sessionId, revision])
 
-      const label = domains === null ? SPACE_TITLE : spaceLabelOf(domains, muted)
+      const label = domains === null || spaceSessionId !== sessionId ? SPACE_TITLE : spaceLabelOf(domains, muted)
       const bound = label !== SPACE_TITLE
       if (CHIP_SWITCH_DOMAINS.length > 0 && CHIP_SWITCH_DOMAINS.every((id) => muted.has(id))) return null
       return h(
@@ -427,6 +435,7 @@
             'div',
             { key: id, style: { display: id === currentId ? 'contents' : 'none' } },
             h(panel.chipModal, {
+              key: spaceSessionId,
               open: true,
               header: id === currentId ? header : undefined,
               host: typeof panel.chipHost === 'function' ? panel.chipHost() : undefined,
@@ -477,6 +486,15 @@
         shell: { spaceLabelOf, CHIP_SWITCH_DOMAINS, readChipMuted, allChipSwitchesOff },
       },
       apply(ctx) {
+        try {
+          applySpace(ctx)
+        } catch (error) {
+          try { console.error('[space-pack] 客户端装配失败：', error) } catch {}
+        }
+      },
+    }
+
+    function applySpace(ctx) {
         for (const [id, panel] of __DOMAINS) {
           try {
             if (typeof panel?.apply === 'function') panel.apply(ctx)
@@ -507,11 +525,15 @@
 
         // 三域设置页改「显示入口」后要立刻反映到 chip 上。四域拿到的是同一个 `ctx`，
         // 那是外壳与它们之间唯一现成的通道——各域是独立 IIFE，共享层传不过去。
-        ctx.__spacePack = {
-          refreshChip() {
-            void readChipMuted().then(setSpaceChipMuted, () => setSpaceChipMuted(new Set()))
-          },
-        }
+        try {
+          ctx.__spacePack = {
+            refreshChip() {
+              spaceRevision += 1
+              for (const listener of spaceChipListeners) listener()
+              void readChipMuted().then(setSpaceChipMuted, () => setSpaceChipMuted(new Set()))
+            },
+          }
+        } catch { /* 冻结 ctx 不应阻止设置页注册。 */ }
         // 装配时也读一次：插件重载后 chip 该显示哪几段，取决于盘上那三个开关。
         void readChipMuted().then(setSpaceChipMuted, () => undefined)
 
@@ -527,5 +549,4 @@
             // 同上。
           }
         }
-      },
     }

@@ -53,9 +53,10 @@
       /**
        * `dryRun` 只把命令应用在内存里、返回同一份视图，不写盘——待保存改动靠它渲染。
        */
-      apply: (cwd, commands, dryRun) => {
+      apply: (cwd, commands, dryRun, sessionId) => {
         const body = {}
         if (cwd) body.cwd = cwd
+        if (sessionId) body.sessionId = sessionId
         body.commands = commands
         if (dryRun === true) body.dryRun = true
         return post(PATHS.apply, body)
@@ -73,42 +74,20 @@
 
 
     function createHost(ctx) {
-      // DSH 0.3.x 将模型目录拆到独立的 remote.models（remote.models.catalog()），
-      // remote.session 仍用于 session.list({})；两处服务均需声明 inject 并做 ctx.get 兜底。
+      // 仍只注入点号键。0.4 Cordis 在 inject/get 时自动把点号归一为冒号。
       let rawRemote = null
       try {
         rawRemote = (ctx && ctx.remote) || null
       } catch {
         rawRemote = null
       }
-      let session = rawRemote && rawRemote.session ? rawRemote.session : undefined
-      let models = rawRemote && rawRemote.models ? rawRemote.models : undefined
-      if (!session && ctx && typeof ctx.get === 'function') {
-        try {
-          session = ctx.get('remote.session')
-        } catch {
-          // 取不到就保持 undefined，工作区列表按空降级。
-        }
+      const namespace = (name) => {
+        try { if (rawRemote?.[name]) return rawRemote[name] } catch { /* 继续探测 */ }
+        try { return ctx?.get?.('remote.' + name) } catch { return undefined }
       }
-      if (!models && ctx && typeof ctx.get === 'function') {
-        try {
-          models = ctx.get('remote.models')
-        } catch {
-          // 0.2.x 没有独立 remote.models 服务，回退到 session.modelCatalog。
-        }
-      }
-      let remote = rawRemote
-      if (rawRemote === null || (session && !rawRemote.session) || (models && !rawRemote.models)) {
-        if (rawRemote !== null || session || models) {
-          remote = {
-            ...(rawRemote || {}),
-            ...(session ? { session: session } : {}),
-            ...(models ? { models: models } : {}),
-            ...(rawRemote && typeof rawRemote.$on === 'function' ? { $on: rawRemote.$on.bind(rawRemote) } : {}),
-          }
-        }
-      }
-      const host = { ctx: ctx, remote: remote }
+      const remote = { session: namespace('session'), models: namespace('models') }
+      try { if (typeof rawRemote?.$on === 'function') remote.$on = rawRemote.$on.bind(rawRemote) } catch { /* 可选订阅 */ }
+      const host = { ctx, remote, workspaces: workspacesServiceOf(ctx) }
       host.catalog = createCatalog(host)
       return host
     }
@@ -128,7 +107,7 @@
           // 与渲染处的查询键同源：服务端按归一化后的 cwd 落盘，渲染也按归一化后的
           // cwd 查。两边各写一遍时 Windows 上必然不等（`C:\x` vs `c:/x`），
           // 待保存标记永不出现。
-          return bindKeyOf(command.cwd)
+          return command.workspaceId ? 'bind-id:' + command.workspaceId : bindKeyOf(command.cwd)
         default:
           // 新建、复制与提示词补丁没有可覆盖的目标：前两者每条都是独立一次决定，
           // 后者的每条只带自己那几个键（按单键去重会丢掉别的键）。

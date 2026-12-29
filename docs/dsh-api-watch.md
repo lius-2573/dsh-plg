@@ -109,15 +109,20 @@
 - 判据：比对 `dsh-atomic-write` 的 `withFileLock` 实现，确认它仍用 `wx` 建锁文件且不 mkdir 父目录
 - 退役：上游在 `withFileLock` 里自己建父目录，或文档化这条顺序要求
 
-### session-header-cwd-immutable
+### model-workspace-ownership
 
-- 包：`@deepseek-ai/dsh-session` / `@deepseek-ai/dsh-workspace`
-- 复刻对象：会话所属工作区取 `SessionHeader.cwd`，并假设它**创建后不可变**。宿主把它声明为 `readonly`，`workspace.attachSession` 按它校验归属，注释原文：both inputs (stored header cwd, workspace path) are immutable
-- 位置：`packages/dsh-space-pack/src/core/cwd.ts:22`
-- 起始版本：0.2.2-rc.5
-- 为什么：本项目的设计是「工作区由用户决定，模型无权变更」。UI 切换工作区是换到该工作区的 blank 会话或新建一个（`sessions.create({ workspaceId })` → `cwd = workspace.path`），不是改现有会话的 cwd。若上游哪天允许改 `header.cwd`，或把 UI 切换改成改现有会话，这条假设就破了——四个包的清单、绑定与开关会跟着模型的一次 `cd` 换目录
-- 判据：确认 `dsh-session/src/types.ts` 的 `SessionHeader.cwd` 仍是 `readonly`，且 `dsh-workspace/src/entity.ts` 的 `attachSession` 仍按 `header.cwd === workspace.path` 校验
-- 退役：宿主提供官方的「会话所属工作区」只读接口，或明确文档化 `header.cwd` 可变
+- 包：`@deepseek-ai/dsh-workspace` / `dsh-storage-domain` / `dsh-api-session-controller` / `dsh-agent`；位置：`src/domains/model/{workspace,hooks}.ts`（0.4.0-model.1）。
+- `header.cwd` 只表示创建目录。0.4 通过 `workspaceRegistry.resolveBySession` 取 ID，`environments.mainDirectory(defaultEnvironmentId)` 取主目录；0.3 使用 `list().sessionIds/path`。Web 可先 `agent/created` 再 `attachSession`，`domain/changed` 的 `workspace/workspaces` 写入事件可早于实体内存更新，需同步补挂与下一轮核对。`agents.turnBoundaryOf(session)` 是空白判据。
+- check：在 `packages/dsh-space-pack` 执行 `pnpm build && pnpm e2e`；再对照两版本 `dsh-api-session-controller/lib/types/commands.js` 的创建/挂接顺序及 `dsh-api-workspace-controller/lib/types/feed.js` 的变更载荷。检验同目录不同 ID、跨目录移动及已有轮次不改模型。
+- retireWhen：宿主为 agent 附带可靠的工作区身份及归属变更事件，且不再支持 0.3 时移除双读与写后核对。
+
+### model-client-remote-and-child-policy
+
+- 包：`@deepseek-ai/cordis` / `dsh-api-gateway` / `dsh-api-settings-controller` / `dsh-tool-subagent` / `dsh-subagent`。位置：`client/domains/model/{protocol,panel}.js`、`src/domains/model/{tools,hooks}.ts`。
+- 0.4 Cordis 将点号键归一到冒号，仍只声明 `remote.models` 和 `remote.session`。`execHostPolicy.currentHost` 非 local 时，子代理仅继承 `workingDirectory.get(parent.session)`。同路由指定 `reasoningEffort: undefined` 阻止沿用父代理的强度。
+- 0.4.0-rc.1 `dsh-tool-subagent/src/index.ts:290–308`（发布包 `lib/index.js:405–418`）：仅自由点名 `hasDelegationModelRequest` 时才读 `subagentModelSelection.allowedRoutes()`；固定的 `agentOptions` 独立做 LLM 探测。`subagent_tier` 不读写此许可列表，路由只能来自父会话所属 pack 的用户预设。工具参数 schema 与运行时均只准 `tier/prompt/label/name/cwd`，拒绝外传路由、强度、嵌套选项或伪造 `channel`。`provider: 'spawn'`、`delivery: 'parent'` 由插件设置。
+- check：运行包级 `pnpm test && pnpm e2e`，比对 0.4 `cordis/lib/index.js` 的 `normalizeServiceName`、`dsh-subagent/lib/index.js` 的 `resolveChildAgentOptions` / `EXEC_HOST_CWD_UNSUPPORTED` 和 `dsh-tool-subagent` 的 `allowedRoutes` 语义；双版本实际 boot 后验证同目录不同工作区、许可列表与档位不相交时固定档首备可用、外传路由遭拒且不改变宿主自由选模。
+- retireWhen：宿主提供稳定的跨版本客户端服务键和可直接消费用户预设路由、校验执行宿主的委派入口后改用并删除本条。
 
 ### client-workspaces-snapshot
 

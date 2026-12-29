@@ -458,6 +458,19 @@ test('补全：换工作区后未重读完的那一帧不显示旧工作区的�
   await pending
 })
 
+test('补全：切换到同目录不同会话后先清缓存，再按会话重读', async () => {
+  const byId = new Map(['one', 'two'].map(id => [id, { id, session: { header: { id, cwd: '/shared' } } }]))
+  const { ctx, providers, emit } = fakeContext({ trees: true, domains: ['mcp'], byId })
+  const view = (_cwd, sessionId) => cwdView()(sessionId ?? 'initial')
+  registerCommandTrees(specOf(ctx, [cwdDomain(view)]))
+  for (const id of byId.keys()) {
+    emit('tui/session-switched', { kind: 'resume', sessionId: id })
+    assert.deepEqual(providers[0].children(['sp']), [])
+    await tick()
+    assert.match(providers[0].children(['sp'])[0].description, new RegExp(id))
+  }
+})
+
 test('补全：切会话后读新工作区（tui/session-switched）', async () => {
   const byId = new Map([['sess-b', { session: { header: { cwd: 'C:/b' } } }]])
   const { ctx, providers, emit } = fakeContext({ trees: true, domains: ['mcp'], byId })

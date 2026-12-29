@@ -1,7 +1,7 @@
 /**
  * 编排层：把三个纯模块接到宿主上（spec §6.1）。
  *
- * 这一层只做四件事：读会话身份、按 cwd 求值 pack、按固定顺序落三条副作用、
+ * 这一层只做四件事：读会话身份、按工作区归属求值 pack、按固定顺序落三条副作用、
  * 登记释放器。所有判定都不在这里——档位、描述、段文本、路由由纯模块给。
  *
  * 顺序是硬约束（spec §6.1）：**先注册工具，注册成功才 deny 官方 subagent，再注入段**。
@@ -11,8 +11,9 @@
  * 监听器抛错会让会话创建失败。
  */
 import { createAgentLifecycle, cwdFromAgent } from '../../core/index.js';
-import { loadState, resolve } from './policy.js';
-import { selectionOf } from './pack.js';
+import { loadState, resolve, scopedState } from './policy.js';
+import { normalizeCwd, selectionOf } from './pack.js';
+import { workspaceIndex } from './workspace.js';
 import { delegationSection, resolvePrompt, TEAM_SECTION_NAME, TEAM_SECTION_ORDER, TEAM_SECTION_TEXT, } from './prompt.js';
 import { describeTiers, probeSupport, registerTierTool } from './tools.js';
 /**
@@ -36,6 +37,14 @@ const CONTENT_MARKERS = ['turn/start', 'request/header'];
  * 取 2850 让本段紧跟在它之后：既不与内置值冲突，又能在模型读到官方推荐后立刻被纠正。
  */
 const DELEGATION_SECTION_ORDER = 2850;
+function releaseEffects(state) {
+    for (const dispose of state.disposers.splice(0)) {
+        try {
+            dispose();
+        }
+        catch { /* 其它资源仍须释放。 */ }
+    }
+}
 function asRecord(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return null;
@@ -73,8 +82,7 @@ function cwdOf(agent) {
 /**
  * 装好两个监听器。
  *
- * 只订阅 `agent/created` 与 `agent/disposed`：`agent/created` 是 serial 派发，
- * 必然早于该 agent 的首次装配，不需要 `agent/pre-step` 每步重算。
+ * 新会话先 created 再 attach；同时监听工作区落盘事件，不在每步模型调用时扫盘。
  */
 export function installHooks(ctx, options = {}) {
     const pathOptions = options.home === undefined ? {} : { home: options.home };
@@ -147,7 +155,11 @@ export function installHooks(ctx, options = {}) {
      * 「子代理插件明明装了，档位工具却从不注册、编排段从不注入」。
      */
     const tierDeps = (agent) => ({
-        resolveFor: async (cwd) => resolve(await loadState(cwd, pathOptions), cwd),
+        resolveFor: async () => {
+            const loaded = await loadState(null, pathOptions);
+            const scope = workspaceIndex(ctx).bySession(agent.session.header?.id ?? agent.id, cwdOf(agent));
+            return resolve(scopedState(loaded, scope.legacyCwd, scope.workspaceId), scope.cwd);
+        },
         llm: (scopedService(agent, 'llm') ?? serviceOf('llm')),
         subagents: scopedService(agent, 'subagents'),
         logger: { warn: (message) => ctx.logger.warn('model-pack: ' + message) },
@@ -168,10 +180,22 @@ export function installHooks(ctx, options = {}) {
      */
     const isBlank = (agent) => {
         const session = agent.session;
+        const agents = serviceOf('agents');
+        if (typeof agents?.['turnBoundaryOf'] === 'function') {
+            try {
+                const boundary = agents['turnBoundaryOf'].call(agents, session);
+                return boundary?.openTurnStartSeq === null && boundary.lastTurn === 0;
+            }
+            catch {
+                return false;
+            }
+        }
         const marks = (event) => {
             const type = asRecord(event)?.['type'];
             return typeof type === 'string' && CONTENT_MARKERS.includes(type);
         };
+        if (typeof session.seq === 'number' && session.seq > 128)
+            return false;
         if (typeof session.snapshotEvents === 'function') {
             let events;
             try {
@@ -201,8 +225,8 @@ export function installHooks(ctx, options = {}) {
         return false;
     };
     /** 按 pack 的会话路由给 agent 换模型。返回是否真的施加过。 */
-    const applySessionRoute = (agent, resolved) => {
-        const route = resolved.pack.session;
+    const applySessionRoute = (agent, resolved, state) => {
+        const route = resolved.pack.session ?? (state?.applied ? state.original : undefined);
         if (route === undefined)
             return false;
         // 有内容的会话不归插件管：模型选择已经写在它自己的日志里。
@@ -214,7 +238,16 @@ export function installHooks(ctx, options = {}) {
             return false;
         }
         try {
+            const current = agent.model?.current?.();
+            // 用户已在官方选择器改过模型时不替他恢复旧值。
+            if (state?.applied && current && (current.provider !== state.applied.provider ||
+                current.model !== state.applied.model || current.reasoningEffort !== state.applied.reasoningEffort))
+                return false;
+            if (state && !state.applied)
+                state.original = current;
             select.call(agent.model, selectionOf(route));
+            if (state)
+                state.applied = resolved.pack.session;
             return true;
         }
         catch (error) {
@@ -248,7 +281,7 @@ export function installHooks(ctx, options = {}) {
             lastErrorText = '档位工具未注册：' + (support.reason ?? '宿主不支持按档位指定模型');
             return;
         }
-        const disposeTool = registerTierTool(agent.raw, deps, support);
+        const disposeTool = registerTierTool(agent.raw, deps, support, resolved);
         if (disposeTool === null) {
             lastErrorText = '档位工具未注册：能力探测通过，但注册被宿主拒绝（详见日志）';
             return;
@@ -313,12 +346,23 @@ export function installHooks(ctx, options = {}) {
     /* ---------------------------------------------------------------- *
      * 施加
      * ---------------------------------------------------------------- */
-    /**
-     * 一个 agent 的完整施加。
-     *
-     * `applySessionRoute` 为假时只做工具与段：恢复的会话与重载后的补施加都不该改写
-     * 用户选过的模型（spec §6.1、§6.5）。
-     */
+    // 一个 profile 三份文件。最近读到的快照供 attach 同步使用，不把会话归属缓存在目录上。
+    let latest;
+    const land = (agent, state, loaded, scope, rewrite) => {
+        const resolved = resolve(scopedState(loaded, scope.legacyCwd, scope.workspaceId), scope.cwd);
+        state.scopeKey = JSON.stringify([scope.workspaceId, scope.legacyCwd]);
+        const sessionKey = JSON.stringify(resolved.pack.session ?? null);
+        if (rewrite && state.sessionKey !== sessionKey)
+            applySessionRoute(agent, resolved, state);
+        state.sessionKey = sessionKey;
+        // 描述、枚举、段文本、deny 必须一起切换；无可用档时恢复官方 subagent。
+        const tierKey = JSON.stringify([resolved.pack.tiers, loaded.prompts]);
+        if (tierKey === state.tierKey)
+            return;
+        releaseEffects(state);
+        applyTierAndSection(agent, resolved, resolvePrompt(loaded.prompts), state);
+        state.tierKey = tierKey;
+    };
     const applyOne = async (agent, state, options) => {
         // 域被关掉：撤掉该 agent 上已注入的工具与段，并忘掉这份记账；
         // 重开时由 reapply 走 bootstrap 重新施加。会话里已写过的模型路由不回滚——
@@ -331,21 +375,18 @@ export function installHooks(ctx, options = {}) {
             return;
         }
         const cwd = cwdOf(agent);
-        if (cwd === null) {
-            warnOnce('no-cwd', 'agent 缺少 cwd，按空 pack 运行');
-            return;
-        }
-        const loaded = await loadState(cwd, pathOptions);
+        const loaded = await loadState(null, pathOptions);
         // 读盘期间该 agent 可能已被销毁（`disposed` 先删了表项）。此时再注册工具或注入段，
         // disposer 会挂到一个已删除的 state 上，永不释放。校验身份，不等就放弃。
         if (lifecycle.stateOf(agent.id) !== state)
             return;
-        const resolved = resolve(loaded, cwd);
-        // 提示词覆盖随 loadState 一起读上来；合并是纯函数，不额外碰盘。
-        const prompt = resolvePrompt(loaded.prompts);
-        if (options.rewriteSelection)
-            applySessionRoute(agent, resolved);
-        applyTierAndSection(agent, resolved, prompt, state);
+        const scope = workspaceIndex(ctx).bySession(agent.session.header?.id ?? agent.id, cwd);
+        if (cwd === null && !scope.workspaceId) {
+            warnOnce('no-cwd', 'agent 缺少 cwd，按空 pack 运行');
+            return;
+        }
+        latest = loaded;
+        land(agent, state, loaded, scope, options.rewriteSelection);
     };
     /**
      * per-agent 生命周期。编排在 `src/core/lifecycle.ts`，这里只交本域的落地与撤销。
@@ -378,7 +419,7 @@ export function installHooks(ctx, options = {}) {
             // 子智能体的路由由父级在创建前捕获，这里插手会与 dsh-subagent 打架。
             if (agent.session.header?.origin === 'subagent')
                 return null;
-            return { disposers: [] };
+            return { id: agent.id, disposers: [] };
         },
         apply: async (state, agent, origin) => {
             try {
@@ -391,30 +432,75 @@ export function installHooks(ctx, options = {}) {
                 recordFailure(agent.id, error);
             }
         },
-        dispose: (state) => {
-            for (const dispose of state.disposers.splice(0)) {
-                try {
-                    dispose();
-                }
-                catch {
-                    // 释放失败无副作用：agent 已经消失。
-                }
-            }
-        },
+        dispose: releaseEffects,
     });
     /* ---------------------------------------------------------------- *
      * 生命周期
      * ---------------------------------------------------------------- */
     const offs = [];
+    let scheduled;
+    const workspaceChanged = (payload) => {
+        const change = asRecord(payload);
+        if (change?.['domain'] !== 'workspace' || !latest || !isEnabled())
+            return;
+        // domain/changed 在 entity.record 替换前就可能发出。attach 用已落盘的名单同步纠正，
+        // 下一轮事件循环再统一处理 detach、删除、增删同目录工作区及环境主目录变化。
+        if (!scheduled)
+            scheduled = setImmediate(() => {
+                scheduled = undefined;
+                if (!latest || !isEnabled())
+                    return;
+                const index = workspaceIndex(ctx);
+                for (const state of lifecycle.values()) {
+                    const agent = lifecycle.agentOfId(state.id);
+                    if (!agent)
+                        continue;
+                    const scope = index.bySession(agent.session.header?.id ?? agent.id, cwdOf(agent));
+                    if (state.scopeKey === JSON.stringify([scope.workspaceId, scope.legacyCwd]))
+                        continue;
+                    try {
+                        land(agent, state, latest, scope, true);
+                    }
+                    catch (error) {
+                        recordFailure(state.id, error);
+                    }
+                }
+            });
+        const ids = asRecord(change['value'])?.['sessionIds'];
+        if (change['table'] !== 'workspaces' || !Array.isArray(ids) || typeof change['key'] !== 'string')
+            return;
+        const row = workspaceIndex(ctx).byId(change['key']);
+        if (!row)
+            return;
+        const members = new Set(ids);
+        for (const state of lifecycle.values()) {
+            const agent = lifecycle.agentOfId(state.id);
+            if (!agent || !members.has(agent.session.header?.id ?? agent.id))
+                continue;
+            const scope = normalizeCwd(cwdOf(agent)) === row.legacyCwd ? row : { ...row, legacyCwd: null };
+            if (state.scopeKey === JSON.stringify([scope.workspaceId, scope.legacyCwd]))
+                continue;
+            try {
+                land(agent, state, latest, scope, true);
+            }
+            catch (error) {
+                recordFailure(state.id, error);
+            }
+        }
+    };
     // 事件名必须带斜杠，与宿主 emit 的字符串逐字一致；写成点号不会报错，也永远不会被调用。
     try {
         offs.push(ctx.on('agent/created', lifecycle.created));
         offs.push(ctx.on('agent/disposed', lifecycle.disposed));
+        offs.push(ctx.on('domain/changed', workspaceChanged));
     }
     catch (error) {
         ctx.logger.warn('model-pack: 订阅会话事件失败，pack 绑定不会在新建会话时生效：' + String(error));
     }
     const stopAll = () => {
+        if (scheduled)
+            clearImmediate(scheduled);
+        latest = undefined;
         for (const off of offs.splice(0)) {
             try {
                 off();
@@ -428,9 +514,7 @@ export function installHooks(ctx, options = {}) {
     /**
      * 用户改了 pack：把所有空白会话的模型位改成新求值出来的路由。
      *
-     * 不筛选命令：判定只有一条——求值出来的会话路由与当前选择不同（select 自己幂等短路），
-     * 且该会话仍是空白。做命令白名单会漏掉"改 default pack 的会话路由"这类间接触发。
-     * 读盘按 cwd 去重：一次保存最多读几份 packs.json。
+     * 已开过轮次的会话只更新委派工具与段；不重写主模型。
      */
     const refreshBlankSessions = async () => {
         let list = [];
@@ -442,7 +526,11 @@ export function installHooks(ctx, options = {}) {
         catch {
             return;
         }
-        const resolvedByCwd = new Map();
+        const loaded = await loadState(null, pathOptions);
+        if (!isEnabled())
+            return;
+        latest = loaded;
+        const index = workspaceIndex(ctx);
         for (const entry of list) {
             let agent = null;
             try {
@@ -452,16 +540,14 @@ export function installHooks(ctx, options = {}) {
                 if (agent.session.header?.origin === 'subagent')
                     continue;
                 const cwd = cwdOf(agent);
-                if (cwd === null)
+                const scope = index.bySession(agent.session.header?.id ?? agent.id, cwd);
+                if (cwd === null && !scope.workspaceId)
                     continue;
-                // 不在这里预检 isBlank：applySessionRoute 内部已有同一判定，且它是
-                // onCreated 路径的通用守卫。预检只省一次读盘，却多付一次全量事件快照。
-                let resolved = resolvedByCwd.get(cwd);
-                if (resolved === undefined) {
-                    resolved = resolve(await loadState(cwd, pathOptions), cwd);
-                    resolvedByCwd.set(cwd, resolved);
-                }
-                applySessionRoute(agent, resolved);
+                const state = lifecycle.stateOf(agent.id);
+                if (state)
+                    land(agent, state, loaded, scope, true);
+                else
+                    applySessionRoute(agent, resolve(scopedState(loaded, scope.legacyCwd, scope.workspaceId), scope.cwd));
             }
             catch (error) {
                 lastErrorText = 'agent=' + (agent?.id ?? '?') + ' 切 pack 后重施加失败：' + String(error);

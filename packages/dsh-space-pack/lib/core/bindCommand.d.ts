@@ -19,6 +19,7 @@ export interface BindChoice {
 }
 /** 一次读取给出的绑定视图。各域自己拼，core 只按字段用。 */
 export interface BindView {
+    readonly workspaceLabel?: string;
     /** 该 cwd 的原始绑定 id；未绑定为 `null`。可能悬空。 */
     readonly binding: string | null;
     /** 生效的 pack id；未绑定或悬空时是 `default`。 */
@@ -34,9 +35,9 @@ export interface BindDomain {
     readonly id: BindDomainId;
     /** 成功后补一句（model 的「只对新会话生效」）。 */
     readonly note?: string;
-    readonly view: (cwd: string) => Promise<BindView>;
+    readonly view: (cwd: string, sessionId?: string) => Promise<BindView>;
     /** 写盘 + 各域自己的写后动作。失败不抛，只记 `warnings`。 */
-    readonly apply: (cwd: string, packId: string | null) => Promise<BindOutcome>;
+    readonly apply: (cwd: string, packId: string | null, sessionId?: string) => Promise<BindOutcome>;
 }
 /**
  * 补全树的活句柄。
@@ -49,9 +50,9 @@ export interface CommandTreesHandle {
     /** 退订事件并注销树。 */
     readonly dispose: () => void;
     /** 把「当前工作区」校准到 cwd：切会话后、或任何一次 `/sp` 执行时调用。 */
-    readonly calibrate: (cwd: string) => void;
+    readonly calibrate: (cwd: string, sessionId?: string) => void;
     /** 绑定成功后，把写后回读的视图同步写进缓存。 */
-    readonly patch: (cwd: string, id: BindDomainId, view: BindView) => void;
+    readonly patch: (cwd: string, id: BindDomainId, view: BindView, sessionId?: string) => void;
 }
 /** 句柄容器：树先注册、命令后注册，命令拿到的必须是容器而不是当时的快照。 */
 export interface CommandTreesSlot {

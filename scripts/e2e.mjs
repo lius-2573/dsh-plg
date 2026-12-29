@@ -456,11 +456,12 @@ async function main() {
     //
     // 本项目的设计是「工作区由用户决定」：UI 上切换工作区不是改现有会话的 cwd，
     // 而是换到该工作区的 blank 会话或新建一个（`sessions.create({ workspaceId })`
-    // → `cwd = workspace.path`）。这里走真实 RPC 建两个工作区各一个会话，验三个包
+    // → `cwd = 工作区主目录`）。这里走真实 RPC 建两个工作区各一个会话，验三个包
     // 的工作区视图读到的是各自会话的 header.cwd。
     //
     // 这条路径单包测试覆盖不到：`cwdFromAgent` 读的是宿主 Agent 的
     // `session.header.cwd`，只有真实装配出来的 Agent 才有这个形状。
+    let modelWorkspace
     {
       const rpc = async (endpoint, args) => {
         const body = {
@@ -489,6 +490,7 @@ async function main() {
       const madeB = await rpc('workspace/create', { request: { path: wsB } })
       const idA = madeA.json?.result?.value?.workspace?.workspaceId
       const idB = madeB.json?.result?.value?.workspace?.workspaceId
+      modelWorkspace = idA
       if (idA === undefined || idB === undefined) {
         skip('工作区: 建不出两个工作区，跳过会话归属断言')
       } else {
@@ -608,8 +610,8 @@ async function main() {
       const renamed = await post(P + '/apply', { commands: [{ op: 'renamePack', packId: entry[0], name: 'e2e-model-r' }] })
       check('model: 改名', renamed.json.ok === true, renamed.json.error)
 
-      const bound = await post(P + '/apply', { commands: [{ op: 'bind', cwd: 'D:/e2e/model', packId: entry[0] }] })
-      check('model: 绑定', bound.json.ok === true, bound.json.error)
+      const bound = await post(P + '/apply', { workspaceId: modelWorkspace, commands: [{ op: 'bind', workspaceId: modelWorkspace, packId: entry[0] }] })
+      check('model: 按实际工作区 ID 绑定', !!modelWorkspace && bound.json.ok === true && bound.json.value.resolved.id === entry[0], bound.json.error)
 
       const dry = await post(P + '/apply', { commands: [{ op: 'showChip', value: false }], dryRun: true })
       const afterDry = await post(P + '/read', {})

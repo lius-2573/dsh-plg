@@ -261,7 +261,7 @@ export function parsePacks(text, path) {
                         defaultFromFile = true;
                     const pack = parsePack(rawPacks[id], id, warnings);
                     if (pack !== null)
-                        packs[id] = pack;
+                        Object.defineProperty(packs, id, { value: pack, enumerable: true, configurable: true, writable: true });
                 }
             }
         }
@@ -303,9 +303,7 @@ export function normalizeCwd(cwd) {
 /**
  * 解析 `workspaces.json`。绑定键在读取时归一，缺失即空表。
  *
- * 早期版本这里还有一个 `extra` 数组（手动添加、不属于任何会话的目录）。那个能力已经
- * 移除：目录由宿主提供，本插件只决定绑定。旧文件里的 `extra` 读取时直接忽略，下次写盘
- * 就自然消失——不做迁移，也不为它保留任何分支。
+ * 不识别的字段不参与求值；修改时保留原文数据。归一化冲突不能靠排序决定赢家。
  */
 export function parseBindings(text, path) {
     const warnings = [];
@@ -313,6 +311,7 @@ export function parseBindings(text, path) {
     if (raw === null)
         return { value: EMPTY_BINDINGS, warnings };
     const bindings = {};
+    const collisions = new Set();
     const rawBindings = raw['bindings'];
     if (rawBindings !== undefined) {
         if (!isRecord(rawBindings)) {
@@ -330,13 +329,34 @@ export function parseBindings(text, path) {
                     warnings.push('bindings 里有空路径，已忽略');
                     continue;
                 }
-                bindings[normalized] = value;
+                if (collisions.has(normalized))
+                    continue;
+                if (Object.hasOwn(bindings, normalized) && bindings[normalized] !== value) {
+                    delete bindings[normalized];
+                    collisions.add(normalized);
+                    warnings.push(`目录「${normalized}」有冲突绑定，已停用该目录回退`);
+                    continue;
+                }
+                Object.defineProperty(bindings, normalized, { value, enumerable: true, configurable: true });
             }
         }
     }
-    // 旧版 `extra` 直接忽略：它不影响求值，也不该在面板上常驻一条告警。
-    // 下次这份文件被重写时它就自然消失。
-    return { value: { bindings }, warnings };
+    const ids = raw['workspaceBindings'];
+    if (ids === undefined)
+        return { value: { bindings }, warnings };
+    if (!isRecord(ids)) {
+        warnings.push('workspaceBindings 不是对象，已停用目录回退');
+        return { value: EMPTY_BINDINGS, warnings };
+    }
+    const workspaceBindings = {};
+    for (const [id, value] of Object.entries(ids)) {
+        if (typeof value !== 'string' || value.trim() === '')
+            warnings.push(`workspaceBindings.${id} 无效，按默认处理`);
+        Object.defineProperty(workspaceBindings, id, {
+            value: typeof value === 'string' && value.trim() !== '' ? value : DEFAULT_PACK_ID, enumerable: true,
+        });
+    }
+    return { value: { bindings, workspaceBindings }, warnings };
 }
 /**
  * 读一个提示词覆盖字段。
@@ -428,32 +448,66 @@ function serialize(value) {
  * pack 按 id 排序、档按 TIER_IDS 排序、两空格缩进、结尾换行：同一份配置必须序列化成
  * 同一串字节，否则每次保存都产生一次无意义的差异。`ui` 段总是写全，`default` 总是在。
  */
-export function serializePacks(book, ui) {
-    const out = {
-        version: 1,
-        ui: { showChip: ui.showChip, defaultTab: ui.defaultTab },
-    };
-    const packs = {};
+export function serializePacks(book, ui, previous) {
+    const original = previous?.text.trim() ? JSON.parse(previous.text) : {};
+    if (original.packs !== undefined && !isRecord(original.packs))
+        throw new Error('packs 不是对象，拒绝覆盖');
+    if (original.ui !== undefined && !isRecord(original.ui))
+        throw new Error('ui 不是对象，拒绝覆盖');
+    const packs = Object.create(null);
     for (const id of Object.keys(book.packs).sort()) {
         const pack = book.packs[id];
         if (pack === undefined)
             continue;
-        // default 的显示名是固定的：文件里写的是别的串（旧版是 default / 出厂方案）也归一。
-        const json = packToJson(pack);
-        packs[id] = id === DEFAULT_PACK_ID ? { ...json, name: DEFAULT_PACK.name } : json;
+        const before = previous?.book.packs[id];
+        const raw = original.packs?.[id];
+        if (raw === undefined) {
+            packs[id] = packToJson(pack);
+            continue;
+        }
+        if (pack === before) {
+            packs[id] = raw;
+            continue;
+        }
+        if (!isRecord(raw) || !before)
+            throw new Error(`pack「${id}」不可读，拒绝覆盖`);
+        // 读侧会忽略坏值、补默认；写侧仅动编辑过的字段，保留其它自定义值及扩展。
+        const updated = { ...raw };
+        if (pack.name !== before.name)
+            updated.name = pack.name;
+        if (pack.session !== before.session) {
+            if (pack.session)
+                updated.session = routeToJson(pack.session);
+            else
+                delete updated.session;
+        }
+        if (pack.tiers !== before.tiers) {
+            if (raw.tiers != null && !isRecord(raw.tiers))
+                throw new Error(`pack「${id}」的 tiers 不可读，拒绝覆盖`);
+            const tiers = { ...raw.tiers };
+            for (const tier of TIER_IDS) {
+                if (before.tiers[tier] === pack.tiers[tier])
+                    continue;
+                if (pack.tiers[tier])
+                    tiers[tier] = pack.tiers[tier];
+                else
+                    delete tiers[tier];
+            }
+            updated.tiers = tiers;
+        }
+        packs[id] = updated;
     }
-    out['packs'] = packs;
-    return serialize(out);
+    for (const id of Object.keys(original.packs ?? {})) {
+        if (previous && !Object.hasOwn(previous.book.packs, id))
+            packs[id] = original.packs[id];
+    }
+    return serialize({ version: 1, ...original, ui: { ...original.ui, ...ui }, packs });
 }
-/** 序列化 `workspaces.json`：绑定键排序，只写 `bindings`。 */
-export function serializeBindings(bindings) {
-    const out = {};
-    for (const key of Object.keys(bindings.bindings).sort()) {
-        const packId = bindings.bindings[key];
-        if (packId !== undefined)
-            out[key] = packId;
-    }
-    return serialize({ version: 1, bindings: out });
+/** 写回不相干的旧字段；目录按原键拼写保存，ID 与路径分表，互不迁移。 */
+export function serializeBindings(bindings, original = {}) {
+    const sorted = (map) => Object.fromEntries(Object.keys(map).sort().map(key => [key, map[key]]));
+    return serialize({ version: 1, ...original, bindings: sorted(bindings.bindings),
+        ...(bindings.workspaceBindings ? { workspaceBindings: sorted(bindings.workspaceBindings) } : {}) });
 }
 /**
  * 序列化提示词覆盖文件。

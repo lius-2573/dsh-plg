@@ -20,6 +20,8 @@ import { type Bindings, type Pack, type PackBook, type PromptOverrides, type UiS
 export interface PackPathOptions {
     /** DSH home 根目录；缺省按宿主规则解析。 */
     readonly home?: string;
+    /** 当前归属。传入时 cwd 仅为调用方已确认唯一、安全的兼容目录。 */
+    readonly workspaceId?: string;
 }
 /** `$DSH_HOME/packs/model/packs.json`：pack 名册与 `ui` 段。 */
 export declare function packsPath(options?: PackPathOptions): string;
@@ -30,7 +32,7 @@ export declare function workspacesPath(options?: PackPathOptions): string;
 export interface PackState {
     readonly packs: PackBook;
     readonly ui: UiState;
-    /** 工作区绑定表。目录清单由宿主提供，这里只有 cwd → pack。 */
+    /** ID 绑定与旧目录绑定。 */
     readonly bindings: Bindings;
     /** 该 cwd 的原始绑定 id；未绑定为 `null`。 */
     readonly binding: string | null;
@@ -53,6 +55,8 @@ export interface PackState {
     readonly warnings: readonly string[];
 }
 export declare function loadState(cwd: string | null, options?: PackPathOptions): Promise<PackState>;
+/** 同一次工作区变更只读一份全局文件快照。切换时必须重新求值，不按 cwd 缓存结果。 */
+export declare function scopedState(state: Omit<PackState, 'binding' | 'packId' | 'pack'>, cwd: string | null, id?: string): PackState;
 /** 取值来自哪一环。面板据此显示「工作区绑定」「默认」还是「未配置」。 */
 export type PackSource = 'workspace' | 'default' | 'builtin';
 export interface ResolvedPack {
@@ -117,7 +121,8 @@ export type PackCommand = {
     readonly packId: string;
 } | {
     readonly op: 'bind';
-    readonly cwd: string;
+    readonly cwd?: string;
+    readonly workspaceId?: string;
     readonly packId: string | null;
 } | {
     readonly op: 'showChip';

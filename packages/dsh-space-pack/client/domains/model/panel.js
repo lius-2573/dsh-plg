@@ -36,9 +36,8 @@
     /** 提示词覆盖的键：编排段一个，档四个（与 src/pack.ts 的 PROMPT_KEYS 一致）。 */
     const PROMPT_DELEGATION_KEY = 'delegation'
     const PROMPT_TIER_FIELDS = ['label', 'text']
-    /** 模型位 pack 名缓存最多读几个工作区：每个工作区要一次 read，不做无界扇出。 */
-    /** 模型位标签缓存最多读几个目录。与其余三包的工作区页上限（30）不是一回事。 */
-    const LABEL_CWD_LIMIT = 8
+    /** 模型位只预热有限数量的会话，当前会话优先。 */
+    const LABEL_SESSION_LIMIT = 8
 
     /** 工作区页每页显示几条；绑定表本身不截断，翻页拿全量。 */
     const WORKSPACES_PAGE = 20
@@ -78,11 +77,31 @@
       return book && isRecord(book.packs) ? book.packs : {}
     }
 
-    /** 绑定表：`{ bindings: Record<cwd, packId> }`。目录清单由宿主的会话列表提供。 */
+    /** 旧目录与工作区 ID 分表，两张表都要参与删除前的影响提示。 */
     function bindingsOf(data) {
       const bindings = data && data.state && data.state.bindings
-      if (!isRecord(bindings)) return { bindings: {} }
-      return { bindings: isRecord(bindings.bindings) ? bindings.bindings : {} }
+      return {
+        bindings: isRecord(bindings?.bindings) ? bindings.bindings : {},
+        workspaceBindings: isRecord(bindings?.workspaceBindings) ? bindings.workspaceBindings : {},
+      }
+    }
+
+    function workspaceRows(data, cwds) {
+      const { bindings, workspaceBindings } = bindingsOf(data)
+      if (Array.isArray(data?.workspaces)) {
+        return data.workspaces.map(({ workspaceId, title, cwd, legacyCwd }) => ({
+          workspaceId,
+          label: [title, cwd, workspaceId].filter(Boolean).join(' · '),
+          binding: Object.hasOwn(workspaceBindings, workspaceId) ? workspaceBindings[workspaceId]
+            : legacyCwd && Object.hasOwn(bindings, legacyCwd) ? bindings[legacyCwd] : null,
+        }))
+      }
+      const keys = new Map()
+      for (const cwd of [...cwds, ...Object.keys(bindings)]) {
+        const key = normalizeCwd(cwd)
+        if (key && !keys.has(key)) keys.set(key, { cwd, label: cwd, binding: bindings[key] })
+      }
+      return [...keys.values()].sort((a, b) => compareCwd(normalizeCwd(a.cwd), normalizeCwd(b.cwd)))
     }
 
     /**
@@ -696,13 +715,7 @@
           }
         }
       }
-      if (currentCwd === null) {
-        let latest = null
-        for (const item of roots) {
-          if (latest === null || (Number(item.updatedAt) || 0) > (Number(latest.updatedAt) || 0)) latest = item
-        }
-        currentCwd = latest === null ? null : latest.cwd
-      }
+      // 找不到指定会话时不能拿最近使用的另一个工作区代替。
       // 不在这里截断：工作区页要能管理全部绑定，截断只属于模型位缓存那一处。
       // 但已删的工作区要滤掉：删注册不删 Session，它的 cwd 每次都会从会话列表冒出来
       // （理由见共享层的 `registeredWorkspacePaths`）。currentCwd 不过滤——当前会话
@@ -729,9 +742,8 @@
      * 一次 read 就带回全部工作区的绑定。
      */
     async function loadPanel(host) {
-      const listing = await listWorkspaces(host, env.sessionId)
       const data = await api.read(null)
-      return { data: data, cwds: listing.cwds }
+      return { data, cwds: Array.isArray(data.workspaces) ? [] : (await listWorkspaces(host, null)).cwds }
     }
 
     /**
@@ -796,7 +808,7 @@
                   command.op === 'duplicatePack',
               )
             ) {
-              refreshChipName(host, env.sessionId)
+              host.ctx?.__spacePack?.refreshChip?.()
               void labelRefresh(host)
             }
             return data
@@ -818,7 +830,7 @@
       const accept = useCallback(
         (data) => {
           setState((prev) => ({ ...prev, phase: 'ready', data: data, error: null }))
-          refreshChipName(host, env.sessionId)
+          host.ctx?.__spacePack?.refreshChip?.()
           void labelRefresh(host)
         },
         [host],
@@ -1462,7 +1474,7 @@
           { style: { ...S.fieldRow, marginTop: '6px' } },
           h('div', { style: S.rowMain },
             h('div', { style: S.rowName }, '会话路由'),
-            h('div', { style: S.rowMeta }, '只作用于该工作区里之后新建的会话；已有会话不变。'),
+            h('div', { style: S.rowMeta }, '只切换空白和新会话的模型；已有轮次的会话不变。'),
           ),
           isRecord(pack.session)
             ? h(Button, { variant: 'secondary', onClick: () => setSession(null), title: '删掉 session 键，回到官方默认' }, '跟随系统默认')
@@ -1480,7 +1492,7 @@
           { style: { ...S.fieldRow, marginTop: '6px' } },
           h('div', { style: S.rowMain },
             h('div', { style: S.rowName }, '档位', h(Tag, null, '子智能体')),
-            h('div', { style: S.rowMeta }, '四档按难度固定；每档的首选与备选各自带模型与思考等级。'),
+            h('div', { style: S.rowMeta }, '模型只能选档，不能指定路由。固定档位独立于宿主自由选模白名单，请只配置允许委派的首选和备选模型。'),
           ),
         ),
         support.subagents === false
@@ -1920,34 +1932,17 @@
     /**
      * 工作区绑定：说明 → 列表（每行一个下拉）。
      *
-     * 目录清单由宿主提供（开过会话的目录，外加绑定表里已有的键）：本插件不再维护
-     * 「手动添加的路径」——那条能力与 `workspaces.json` 的 `extra` 字段一并删掉了，
-     * 目录从哪来回宿主，本插件只决定「目录 → pack」。
-     *
-     * 绑定只影响该目录下的空白会话（还没开过轮次）：创建、恢复、改绑定三个时点都会
-     * 重新施加；开了轮次的会话不会被这里改写。
+     * ID、名称和主目录由服务端从注册表返回；目录重复时也必须显示两行。
      */
     function WorkspaceBoard(props) {
       const packs = props.packs
       const paths = props.paths
-      const bindings = props.bindings
       const pending = props.pending
       const queue = props.queue
       const [limit, setLimit] = useState(WORKSPACES_PAGE)
 
       /** 绑到 default 与未绑定同义：下拉里只认普通 pack。 */
       const usableBinding = (id) => (typeof id === 'string' && id !== DEFAULT_PACK_ID ? id : null)
-      const boundOf = (cwd) => {
-        const key = normalizeCwd(cwd)
-        if (key === null) return null
-        const exact = bindings[key]
-        if (typeof exact === 'string') return usableBinding(exact)
-        const lower = key.toLowerCase()
-        for (const candidate of Object.keys(bindings)) {
-          if (candidate.toLowerCase() === lower) return usableBinding(bindings[candidate])
-        }
-        return null
-      }
 
       // 只列普通 pack：第一项「默认」发 `packId: null` 删键，而绑到 `default`
       // 在服务端被归一成同一个动作（bind 的 packId === 'default' 也删键）。
@@ -1959,19 +1954,20 @@
         'div',
         { style: S.block },
         h('div', { style: S.blockTitleSticky }, '工作区绑定'),
-        h('div', { style: { ...S.hint, marginBottom: '8px' } }, '绑定只影响该目录下还没发出请求的会话；开了轮次的会话不换 pack。未绑定即默认。改动进待保存，点「保存」才写盘。'),
+        h('div', { style: { ...S.hint, marginBottom: '8px' } }, '按工作区 ID 绑定。目录唯一且与会话创建目录一致时才沿用旧目录配置。保存后更新委派档位，只为空白会话切换主模型。'),
         paths.length === 0
           ? h('div', { style: S.empty }, '还没有可绑定的工作区：打开过一次会话的目录会出现在这里。')
-          : paths.slice(0, limit).map((cwd) => {
-              const key = normalizeCwd(cwd)
-              const dirty = key !== null && pending.keys.has(bindKeyOf(cwd))
-              const bound = boundOf(cwd)
+          : paths.slice(0, limit).map((row) => {
+              const target = row.workspaceId ? { workspaceId: row.workspaceId } : { cwd: row.cwd }
+              const key = pendingKey({ op: 'bind', ...target })
+              const dirty = pending.keys.has(key)
+              const bound = usableBinding(row.binding)
               // 悬空引用（pack 已删）显示成「默认」，与服务端读侧的行为一致。
               const value = bound !== null && packs.some((pack) => pack.id === bound) ? bound : ''
               return h(
                 'div',
                 {
-                  key: cwd,
+                  key,
                   style: {
                     display: 'flex',
                     alignItems: 'center',
@@ -1983,7 +1979,7 @@
                 h(
                   'div',
                   { style: { flex: '1 1 auto', minWidth: 0 } },
-                  h('div', { style: S.path, title: cwd }, cwd),
+                  h('div', { style: S.path, title: row.label }, row.label),
                   dirty ? h(Tag, { title: '这项改动还没保存' }, '待保存') : null,
                 ),
                 h(
@@ -1992,7 +1988,7 @@
                   h(ModelPicker, {
                     value: value,
                     options: options,
-                    onChange: (next) => queue([{ op: 'bind', cwd: cwd, packId: next === '' ? null : next }]),
+                    onChange: (next) => queue([{ op: 'bind', ...target, packId: next === '' ? null : next }]),
                   }),
                 ),
               )
@@ -2072,25 +2068,7 @@
         return counts
       }, [missingRoutes])
 
-      /**
-       * 绑定列表：会话来的目录与绑定表里多出来的目录合并，按归一化键去重，
-       * 再按路径排序——一页只该有一个顺序。
-       *
-       * 绑定表里可能有会话已经删掉的目录：不列出来的话，这些绑定既看不见也解不开。
-       */
-      const paths = useMemo(() => {
-        const list = []
-        const seen = {}
-        const add = (cwd) => {
-          const key = normalizeCwd(cwd)
-          if (key === null || seen[key] === true) return
-          seen[key] = true
-          list.push(cwd)
-        }
-        for (const cwd of state.cwds) add(cwd)
-        for (const cwd of Object.keys(bindings.bindings)) add(cwd)
-        return list.sort((a, b) => compareCwd(normalizeCwd(a), normalizeCwd(b)))
-      }, [state.cwds, bindings.bindings])
+      const paths = useMemo(() => workspaceRows(data, state.cwds), [state.cwds, data])
 
       /**
        * 新建或复制后展开新出现的那一张。
@@ -2275,7 +2253,7 @@
               packs: packs,
               // 只把磁盘上真实存在的 id 传下去：新建还没保存的那些不给删除按钮。
               realIds: new Set(base !== null ? Object.keys(packsOf(base)) : []),
-              bindings: bindings.bindings,
+              bindings: { ...bindings.bindings, ...bindings.workspaceBindings },
               expanded: expanded,
               isPending: packPending,
               onCreate: createPack,
@@ -2296,7 +2274,6 @@
           ? h(WorkspaceBoard, {
               packs: packs,
               paths: paths,
-              bindings: bindings.bindings,
               pending: pending,
               queue: enqueue,
             })
@@ -2353,12 +2330,11 @@
     // ---------- 模型位 pack 名 ----------
 
     /**
-     * 会话 id → cwd、cwd → pack 名。**只在 apply 里写**，slot 组件只读。
+     * 会话 ID → pack 名。不能跨会话共享目录缓存，即使创建目录相同。
      *
      * 为什么不在组件里取数：`conversation.input.model.label` 的渲染一旦抛错，
      * 官方触发按钮会退回默认文字（见 ui-model-selection README「模型名称扩展」）。
-     * 所以组件里不请求、不挂交互，取数全部提前到 apply：先 session.list 得到
-     * sessionId→cwd，再按 cwd 各 read 一次。
+     * 所以标签组件里不请求。首次预热有限会话；切换后只刷新当前会话。
      *
      * 唯一的订阅是缓存版本号（`labelVersion`）：写完缓存要有人通知 composer 重渲染，
      * 否则改完绑定只能整页刷新才看得到新名字。订阅的是本模块自己的 signal，不碰宿主。
@@ -2367,8 +2343,8 @@
      * 会话绑定把 `sessionId` 作为普通 prop 交给组件（不是 hook，不订阅）。
      */
     const labelCache = {
-      session: new Map(), // sessionId -> cwd
-      name: new Map(), // cwd -> pack 显示名
+      current: '',
+      name: new Map(), // sessionId -> pack 显示名
       running: null, // 单飞：并发重读只跑一次
       queued: false, // 单飞期间又来了一次整轮重读的请求
     }
@@ -2435,9 +2411,7 @@
     function labelNameOf(sessionId) {
       try {
         if (typeof sessionId !== 'string' || sessionId === '') return ''
-        const cwd = labelCache.session.get(sessionId)
-        if (typeof cwd !== 'string' || cwd === '') return ''
-        const name = labelCache.name.get(cwd)
+        const name = labelCache.name.get(sessionId)
         return typeof name === 'string' ? name : ''
       } catch {
         return ''
@@ -2458,39 +2432,30 @@
       }
       const run = (async () => {
         try {
-          const session = host.remote && host.remote.session
-          if (!session || typeof session.list !== 'function') return
-          let listing
-          try {
-            listing = await session.list({})
-          } catch {
-            return
-          }
-          if (!listing || listing.ok !== true) return
-          const items = listing.value && Array.isArray(listing.value.items) ? listing.value.items : []
-          const nextSession = new Map()
-          const cwds = []
-          for (const item of items) {
-            if (!item || item.origin === 'subagent') continue
-            if (typeof item.sessionId !== 'string' || item.sessionId === '') continue
-            if (typeof item.cwd !== 'string' || item.cwd === '') continue
-            nextSession.set(item.sessionId, item.cwd)
-            if (cwds.indexOf(item.cwd) < 0 && cwds.length < LABEL_CWD_LIMIT) cwds.push(item.cwd)
+          const current = labelCache.current
+          const sessions = new Set()
+          if (current) sessions.add(current)
+          else {
+            const listing = await host.remote?.session?.list?.({})
+            if (!listing?.ok || !Array.isArray(listing.value?.items)) return
+            for (const item of listing.value.items) {
+              if (item?.origin !== 'subagent' && typeof item?.sessionId === 'string' && item.sessionId) sessions.add(item.sessionId)
+              if (sessions.size >= LABEL_SESSION_LIMIT) break
+            }
           }
           const names = new Map()
           await Promise.all(
-            cwds.map(async (cwd) => {
+            [...sessions].map(async (sessionId) => {
               try {
-                const name = labelPackNameOf(await api.read(cwd))
-                if (name === '') names.delete(cwd)
-                else names.set(cwd, name)
+                const name = labelPackNameOf(await api.read(null, sessionId))
+                if (name !== '') names.set(sessionId, name)
               } catch {
-                // 这个工作区读不到就不缓存：该目录下的会话退回纯模型名。
+                // 归属未知：仅显示官方模型名。
               }
             }),
           )
+          if (labelCache.current !== current || labelCache.queued) return
           const changed = !sameNames(labelCache.name, names)
-          labelCache.session = nextSession
           labelCache.name = names
           if (changed) bumpLabel()
         } catch {
@@ -2575,44 +2540,10 @@
     }
 
 
-    /** chip 的请求序号：两段串行（列工作区 → 读策略）窗口最大，旧响应必须丢弃。 */
-    let chipSeq = 0
-
-    function refreshChipName(host, sessionId) {
-      if (typeof sessionId !== 'string' || sessionId === '') {
-        chipName.set(null)
-        return
-      }
-      const id = ++chipSeq
-      listWorkspaces(host, sessionId).then(
-        (listing) => {
-          if (id !== chipSeq) return
-          const cwd = listing.currentCwd
-          if (cwd === null) {
-            chipName.set(null)
-            return
-          }
-          api.read(cwd).then(
-            (data) => {
-              if (id !== chipSeq) return
-              // 悬空绑定（pack 已删）按「默认」显示：服务端求值链已经回落，
-              // chip 上写「xxx（已删除）」只会让人以为还在用它。
-              const bound = bindingOf(data)
-              const known = bound !== null && isRecord(packsOf(data)[bound])
-              chipName.set(known ? packNameOf(data, bound) : null)
-            },
-            () => {
-              if (id !== chipSeq) return
-              // 读不到就退回默认：chip 本身不能因此消失。
-              chipName.set(null)
-            },
-          )
-        },
-        () => {
-          if (id !== chipSeq) return
-          chipName.set(null)
-        },
-      )
+    function focusSession(sessionId) {
+      if (labelCache.current === sessionId) return
+      labelCache.current = sessionId
+      if (sessionId && __chipHost) void labelRefresh(__chipHost)
     }
     /**
      * chip 的弹层：这张 pack 与默认差在哪，就地切换。
@@ -2642,12 +2573,12 @@
         if (!open) return undefined
         if (typeof sessionId !== 'string' || sessionId === '') return undefined
         let alive = true
-        setState((prev) => ({ loading: prev.data === null, error: null, cwd: prev.cwd, data: prev.data }))
+        setState({ loading: true, error: null, cwd: null, data: null })
         ;(async () => {
-          const listing = await listWorkspaces(host, sessionId)
-          const cwd = listing.currentCwd
-          const data = cwd === null ? null : await api.read(cwd)
-          return { cwd: cwd, data: data }
+          const data = await api.read(null, sessionId)
+          const scope = data.workspace
+          if (!scope?.workspaceId && !scope?.legacyCwd) throw new Error('会话尚未挂接工作区，无法绑定。')
+          return { cwd: scope.cwd, data }
         })().then(
           (result) => {
             if (alive) setState({ loading: false, error: null, cwd: result.cwd, data: result.data })
@@ -2664,14 +2595,12 @@
       }, [open, sessionId, host])
 
       const cwd = state.cwd
-      const preview = useCallback((commands) => api.apply(cwd, commands, true), [cwd])
-      const apply = useCallback((commands) => api.apply(cwd, commands), [cwd])
+      const preview = useCallback((commands) => api.apply(null, commands, true, sessionId), [sessionId])
+      const apply = useCallback((commands) => api.apply(null, commands, false, sessionId), [sessionId])
       const accept = useCallback(
         (view) => {
           setState((prev) => ({ ...prev, data: view, error: null }))
-          const id = bindingOf(view)
-          const known = id !== null && isRecord(packsOf(view)[id])
-          chipName.set(known ? packNameOf(view, id) : null)
+          host.ctx?.__spacePack?.refreshChip?.()
           // 绑定改了，模型位那一行的 pack 名要跟着换：它读的是 apply 之前的缓存。
           void labelRefresh(host)
         },
@@ -2711,8 +2640,9 @@
       const rows = data !== null && !usingDefault ? diffOf(data, boundId) : []
 
       const bindTo = (packId) => {
-        if (typeof cwd !== 'string' || cwd === '') return
-        pending.push([{ op: 'bind', cwd: cwd, packId: packId === DEFAULT_PACK_ID ? null : packId }])
+        const workspaceId = base?.workspace?.workspaceId
+        if (!workspaceId && !cwd) return
+        pending.push([{ op: 'bind', ...(workspaceId ? { workspaceId } : { cwd }), packId: packId === DEFAULT_PACK_ID ? null : packId }])
       }
 
       const commit = () => {
@@ -2742,7 +2672,7 @@
             'div',
             { style: { display: 'flex', alignItems: 'baseline', gap: '10px', marginTop: '2px' } },
             props.header === undefined ? h('div', { style: S.title }, data === null ? '读取中' : usingDefault ? '默认' : packNameOf(data, boundId)) : null,
-            h('span', { style: { ...S.hint, marginLeft: 'auto' } }, '当前工作区'),
+            h('span', { style: { ...S.hint, marginLeft: 'auto' } }, base?.workspace?.title || cwd || '当前工作区'),
           ),
           state.error ? h('div', { style: { ...S.error, marginTop: '8px' } }, state.error) : null,
           data === null
@@ -2751,7 +2681,7 @@
                 'div',
                 { style: { marginTop: '10px' } },
                 usingDefault
-                  ? h('div', { style: S.hint }, '这个目录没有指定 pack，按默认运行。')
+                  ? h('div', { style: S.hint }, '这个工作区按默认运行。')
                   : h(
                       'div',
                       null,
@@ -2763,7 +2693,7 @@
                 h(
                   'div',
                   { style: { ...S.hint, marginTop: '14px', marginBottom: '6px' } },
-                  '换一张 pack：点一行就预览它对这个目录的影响，保存后才生效',
+                  '换一张 pack：点一行预览，保存后才生效',
                 ),
                 // 平铺全部 pack 而不是「当前值 + 下拉」：下拉要先展开才看得全，
                 // 而这里的选择本来就是「挨个看看别人是什么样」。
@@ -2792,7 +2722,7 @@
                 h(
                   'div',
                   { style: { ...S.hint, marginTop: '6px' } },
-                  '保存后，这个目录里已开着的会话也会在下一个回合边界重新求值。',
+                  '保存后更新委派档位，只为空白会话切换主模型。',
                 ),
               ),
           /*
@@ -2866,7 +2796,8 @@
       /** 合并后的 chip 弹层：外壳按 tab 渲染它，本域不再自己注册 overlay。 */
       chipModal: ChipModal,
       chipHost: () => __chipHost,
-      __internals: { pendingKey, createQueue, frozenRank, packListOf, usePending, listWorkspaces, TABS, PackRoster, WorkspaceBoard, SettingsPanel, ChipModal, catalogSettled, providerUnsettled, missingRoutesOf, MissingRoutes, createHost, createCatalog },
+      focusSession,
+      __internals: { pendingKey, createQueue, frozenRank, packListOf, usePending, listWorkspaces, workspaceRows, focusSession, TABS, PackRoster, WorkspaceBoard, SettingsPanel, ChipModal, catalogSettled, providerUnsettled, missingRoutesOf, MissingRoutes, createHost, createCatalog },
       // DSH 0.3.x 中模型目录挂在独立服务 `remote.models`（`remote.models.catalog()`），
       // `remote.session` 仍用于读取会话/工作区列表，必须同时声明。
       inject: ['slots', 'remote', 'remote.session', 'remote.models'],
@@ -2954,6 +2885,13 @@
 
       if (typeof ctx.on === 'function') {
         ctx.effect(() => ctx.on('connection/reset', () => labelRefresh(host)), 'model-pack: 模型位 pack 名重读')
+      }
+
+      if (typeof host.workspaces?.list?.subscribe === 'function') {
+        ctx.effect(() => host.workspaces.list.subscribe(() => {
+          ctx.__spacePack?.refreshChip?.()
+          void labelRefresh(host)
+        }), 'model-pack: 工作区归属变化')
       }
 
       ctx.effect(() => {

@@ -11,6 +11,7 @@
  */
 import { readFetchFace, registerCommandTrees, registerRoutes, registerSpaceCommand, resolveSession, } from './core/index.js';
 import * as model from './domains/model/index.js';
+import { workspaceIndex } from './domains/model/workspace.js';
 import { createGate } from './gate.js';
 import { DOMAIN_IDS } from './settings.js';
 import { MOUNTED_DOMAIN_IDS, summarize } from './summary.js';
@@ -107,8 +108,9 @@ export function apply(ctx) {
                 if (resolved === null) {
                     return { ok: false, error: { code: 'unknown-session', message: '未知会话：' + sessionId } };
                 }
-                const domains = await summarize(resolved.cwd, domainEnabled);
-                return { ok: true, value: { domains, settings: gate.settings() } };
+                const workspace = workspaceIndex(context).bySession(sessionId, resolved.cwd);
+                const domains = await summarize(workspace.legacyCwd, domainEnabled, workspace.workspaceId);
+                return { ok: true, value: { workspace, domains, settings: gate.settings() } };
             },
             apply: async (body) => {
                 const raw = body === null ? null : body['domains'];

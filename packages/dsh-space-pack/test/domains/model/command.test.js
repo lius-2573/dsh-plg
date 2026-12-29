@@ -19,7 +19,7 @@ async function freshHome() {
   return await mkdtemp(join(tmpdir(), 'model-pack-cmd-'))
 }
 
-const CONTEXT = { get() { throw new Error('no services') }, logger: { warn() {} } }
+const CONTEXT = { get() { return undefined }, logger: { warn() {} } }
 
 const STANDARD = {
   name: '标准',

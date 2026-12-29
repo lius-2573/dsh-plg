@@ -147,6 +147,85 @@ test('正常路径：缺省 cwd 用调用方会话目录解析 pack', async () =
   assert.equal('cwd' in harness.started[0], false, '没给 cwd 时不传，让宿主自己继承')
 })
 
+test('0.4 远程执行宿主只继承当前目录，异目录拒绝且不启动，本机仍可显式切目录', async () => {
+  const harness = makeHarness()
+  const { agent, registered } = makeAgent('/initial')
+  const get = agent.ctx.get
+  let kind = 'ssh'
+  agent.ctx.get = key => key === 'execHostPolicy' ? { currentHost: () => ({ kind }) }
+    : key === 'workingDirectory' ? { get: () => '/active' } : get(key)
+  registerTierTool(agent, harness.deps)
+  const fail = await executeOf(registered, 'tier1', { cwd: '/initial' }, { agent })
+  assert.match(fail.message, /EXEC_HOST_CWD_UNSUPPORTED/)
+  assert.equal(harness.started.length, 0)
+  await executeOf(registered, 'tier1', { cwd: '/active' }, { agent })
+  assert(!('cwd' in harness.started[0]))
+  kind = 'local'
+  await executeOf(registered, 'tier1', { cwd: '/other' }, { agent })
+  assert.equal(harness.started[1].cwd, '/other')
+})
+
+test('固定首选与备选独立于宿主自由选模许可列表，且不修改父级选模', async () => {
+  const { agent, registered } = makeAgent()
+  const parent = Object.freeze({ provider: 'other', model: 'parent' })
+  const allowed = Object.freeze([Object.freeze({ provider: 'other', model: 'free' })])
+  let requests = 0, primaryOffline = false
+  const policy = { allowedRoutes() { requests++; return allowed } }
+  const get = agent.ctx.get
+  agent.ctx.get = key => key === 'subagentModelSelection' ? policy : get(key)
+  agent.model = { current: () => parent, select: () => assert.fail('不能修改父级模型') }
+  const harness = makeHarness({ probe(sel) { if (primaryOffline && sel.model === PRIMARY.model) throw new Error('offline') } })
+  registerTierTool(agent, harness.deps)
+  assert.equal((await executeOf(registered, 'tier1', {}, { agent })).kind, 'activation')
+  primaryOffline = true
+  assert.equal((await executeOf(registered, 'tier1', {}, { agent })).kind, 'activation')
+  assert.deepEqual(harness.started.map(spec => spec.agentOptions), [PRIMARY, FALLBACK])
+  assert.deepEqual(harness.probed, [PRIMARY, PRIMARY, FALLBACK])
+  assert.equal(requests, 0)
+  assert.equal(policy.allowedRoutes(), allowed)
+  assert.equal(agent.model.current(), parent)
+})
+
+test('固定档位 schema 和直接 execute 都拒绝模型、强度、通道和其它覆盖项，不探测或启动', async () => {
+  const { agent, registered } = makeAgent()
+  const harness = makeHarness()
+  registerTierTool(agent, harness.deps, undefined, resolvedWith({ tier1: TIER1 }))
+  const { parameters, execute } = registered[0]
+  assert.equal(parameters.additionalProperties, false)
+  assert.deepEqual(Object.keys(parameters.properties).sort(), ['cwd', 'label', 'name', 'prompt', 'tier'])
+  const valid = { tier: 'tier1', prompt: 'work' }
+  for (const key of ['provider', 'model', 'reasoningEffort', 'reasoning_effort', 'agentOptions', 'channel', 'delivery', 'agentPreset', 'parent', 'maxDepth', 'packId', 'workspaceId', '__proto__', 'constructor']) {
+    const value = key === 'agentOptions' ? PRIMARY : 'supplied'
+    const result = await execute({ ...valid, [key]: value }, { agent })
+    assert.equal(result.kind, 'error')
+    assert.ok(result.message.includes(key))
+  }
+  for (const raw of [null, [], { ...valid, model: null }, { ...valid, prompt: { channel: 'caller' } }, { ...valid, tier: 'tier1/other' }, Object.assign(Object.create({ model: 'override' }), valid)]) {
+    assert.equal((await execute(raw, { agent })).kind, 'error')
+  }
+  assert.deepEqual(harness.resolvedCalls, [])
+  assert.deepEqual(harness.probed, [])
+  assert.deepEqual(harness.started, [])
+  const ok = await execute(Object.freeze(Object.assign(Object.create(null), valid)), { agent })
+  assert.equal(ok.kind, 'activation')
+  assert.equal(harness.started[0].provider, 'spawn')
+  assert.equal(harness.started[0].delivery, 'parent')
+  assert.deepEqual(harness.started[0].agentOptions, PRIMARY)
+})
+
+test('同路由跟随默认思考强度时清除继承值；已取消不启动', async () => {
+  const route = { provider: 'synthetic', model: 'm' }
+  const harness = makeHarness({ tiers: { tier1: { name: 'n', primary: route, fallbacks: [] } } })
+  const { agent, registered } = makeAgent()
+  registerTierTool(agent, harness.deps)
+  await executeOf(registered, 'tier1', {}, { agent })
+  const merged = { ...route, reasoningEffort: 'inherited', ...harness.started[0].agentOptions }
+  assert.equal(merged.reasoningEffort, undefined)
+  const cancelled = await executeOf(registered, 'tier1', {}, { agent, signal: AbortSignal.abort() })
+  assert.equal(cancelled.kind, 'error')
+  assert.equal(harness.started.length, 1)
+})
+
 test('显式 cwd 只作用于子智能体，不换 pack', async () => {
   const harness = makeHarness()
   const { agent, registered } = makeAgent('D:\\work\\alpha')

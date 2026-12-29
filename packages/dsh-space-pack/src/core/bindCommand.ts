@@ -60,6 +60,7 @@ export interface BindChoice {
 
 /** 一次读取给出的绑定视图。各域自己拼，core 只按字段用。 */
 export interface BindView {
+  readonly workspaceLabel?: string
   /** 该 cwd 的原始绑定 id；未绑定为 `null`。可能悬空。 */
   readonly binding: string | null
   /** 生效的 pack id；未绑定或悬空时是 `default`。 */
@@ -77,9 +78,9 @@ export interface BindDomain {
   readonly id: BindDomainId
   /** 成功后补一句（model 的「只对新会话生效」）。 */
   readonly note?: string
-  readonly view: (cwd: string) => Promise<BindView>
+  readonly view: (cwd: string, sessionId?: string) => Promise<BindView>
   /** 写盘 + 各域自己的写后动作。失败不抛，只记 `warnings`。 */
-  readonly apply: (cwd: string, packId: string | null) => Promise<BindOutcome>
+  readonly apply: (cwd: string, packId: string | null, sessionId?: string) => Promise<BindOutcome>
 }
 
 /**
@@ -93,9 +94,9 @@ export interface CommandTreesHandle {
   /** 退订事件并注销树。 */
   readonly dispose: () => void
   /** 把「当前工作区」校准到 cwd：切会话后、或任何一次 `/sp` 执行时调用。 */
-  readonly calibrate: (cwd: string) => void
+  readonly calibrate: (cwd: string, sessionId?: string) => void
   /** 绑定成功后，把写后回读的视图同步写进缓存。 */
-  readonly patch: (cwd: string, id: BindDomainId, view: BindView) => void
+  readonly patch: (cwd: string, id: BindDomainId, view: BindView, sessionId?: string) => void
 }
 
 /** 句柄容器：树先注册、命令后注册，命令拿到的必须是容器而不是当时的快照。 */
@@ -310,16 +311,22 @@ async function run(spec: SpaceCommandSpec, raw: unknown): Promise<BindCommandRes
   }
 }
 
+function sessionIdOf(agent: unknown): string | undefined {
+  const raw = asRecord(agent)
+  const id = asRecord(asRecord(raw?.['session'])?.['header'])?.['id'] ?? raw?.['id']
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
 async function handle(spec: SpaceCommandSpec, invocation: Invocation): Promise<BindCommandResult> {
-  // 工作区一律取 header.cwd：绑定键、面板 chip 与模型侧求值读的都是它。
+  const sessionId = sessionIdOf(invocation.agent)
   const cwd = cwdFromAgent(invocation.agent)
   if (cwd === null) return error('读不到会话所属工作区，Space Pack 绑定未改动')
   // 任何一次执行都校准补全树：DST 的 `children` 收不到会话，命令的 agent 是唯一
   // 准确的工作区信号（ADR-0031）。Web 上没有树，这里是 no-op。
-  spec.trees?.current?.calibrate(cwd)
+  spec.trees?.current?.calibrate(cwd, sessionId)
 
   const raw = invocation.rawInput.trim()
-  if (raw === '') return overview(spec, cwd)
+  if (raw === '') return overview(spec, cwd, sessionId)
 
   const { domain, rest } = parseInput(raw)
   const target = spec.domains.find((entry) => entry.id === domain)
@@ -332,22 +339,22 @@ async function handle(spec: SpaceCommandSpec, invocation: Invocation): Promise<B
 
   let view: BindView
   try {
-    view = await target.view(cwd)
+    view = await target.view(cwd, sessionId)
   } catch (thrown) {
     return error(`读取 ${target.id} 名册失败，未改动：${String(thrown)}`)
   }
 
   if (rest === '') return listDomain(spec, cwd, target, view)
-  return bind(spec, cwd, target, view, rest)
+  return bind(spec, cwd, target, view, rest, sessionId)
 }
 
 /** 无参：四域现状。 */
-async function overview(spec: SpaceCommandSpec, cwd: string): Promise<BindCommandResult> {
+async function overview(spec: SpaceCommandSpec, cwd: string, sessionId?: string): Promise<BindCommandResult> {
   const rows = await Promise.all(
     spec.domains.map(async (domain) => {
       if (!spec.enabled(domain.id)) return { id: domain.id, state: 'closed' as const }
       try {
-        return { id: domain.id, state: 'ok' as const, view: await domain.view(cwd) }
+        return { id: domain.id, state: 'ok' as const, view: await domain.view(cwd, sessionId) }
       } catch {
         return { id: domain.id, state: 'failed' as const }
       }
@@ -363,7 +370,7 @@ async function overview(spec: SpaceCommandSpec, cwd: string): Promise<BindComman
   return {
     kind: 'success',
     text: [
-      `工作区：${cwd}`,
+      `工作区：${rows.find(row => row.view?.workspaceLabel)?.view?.workspaceLabel ?? cwd}`,
       ...lines,
       '',
       `用 /${spec.command} <域> <pack 名> 绑定，/${spec.command} <域> default 解绑。`,
@@ -386,7 +393,7 @@ function listDomain(
   return {
     kind: 'success',
     text: [
-      `${cwd} 的 ${domain.id} pack：`,
+      `${view.workspaceLabel ?? cwd} 的 ${domain.id} pack：`,
       ...lines,
       `用 /${spec.command} ${domain.id} <名字> 绑定，/${spec.command} ${domain.id} default 解绑。`,
     ].join('\n'),
@@ -428,8 +435,9 @@ async function bind(
   domain: BindDomain,
   view: BindView,
   typed: string,
+  sessionId?: string,
 ): Promise<BindCommandResult> {
-  if (typed === DEFAULT_PACK_ID) return bindTo(spec, domain, cwd, null, DEFAULT_PACK_ID)
+  if (typed === DEFAULT_PACK_ID) return bindTo(spec, domain, cwd, null, DEFAULT_PACK_ID, sessionId)
 
   const matched = matchChoice(view, typed)
   if (matched.ambiguous !== undefined) {
@@ -440,7 +448,7 @@ async function bind(
     return error(`没有名为 \`${typed}\` 的 ${domain.id} pack；用 /${spec.command} ${domain.id} 看清单`)
   }
   const choice = matched.choice
-  return bindTo(spec, domain, cwd, choice.builtin ? null : choice.id, labelOf(choice))
+  return bindTo(spec, domain, cwd, choice.builtin ? null : choice.id, labelOf(choice), sessionId)
 }
 
 /**
@@ -455,17 +463,18 @@ async function bindTo(
   cwd: string,
   packId: string | null,
   display: string,
+  sessionId?: string,
 ): Promise<BindCommandResult> {
   let outcome: BindOutcome
   try {
-    outcome = await domain.apply(cwd, packId)
+    outcome = await domain.apply(cwd, packId, sessionId)
   } catch (thrown) {
     return error(`${domain.id} 绑定未写入：${String(thrown)}`)
   }
 
   let after: BindView | null = null
   try {
-    after = await domain.view(cwd)
+    after = await domain.view(cwd, sessionId)
   } catch {
     // 回读失败不影响「写成功没有」这个结论的依据——但也就无从复核，按失败处理。
     after = null
@@ -476,12 +485,12 @@ async function bindTo(
   }
 
   // 写后回读的视图就是要显示的东西：直接塞进补全缓存，不必等 TTL 重读（ADR-0031）。
-  spec.trees?.current?.patch(cwd, domain.id, after)
+  spec.trees?.current?.patch(cwd, domain.id, after, sessionId)
 
   const head =
     packId === null
-      ? `已解除 ${cwd} 的 ${domain.id} 绑定，改按默认求值`
-      : `已把 ${cwd} 绑定到 ${display}（${domain.id}）`
+      ? `已解除 ${after.workspaceLabel ?? cwd} 的 ${domain.id} 绑定，改按默认求值`
+      : `已把 ${after.workspaceLabel ?? cwd} 绑定到 ${display}（${domain.id}）`
   return {
     kind: 'success',
     text: domain.note === undefined ? head : `${head}\n${domain.note}`,
@@ -524,6 +533,7 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
   let cache: Map<BindDomainId, BindView> | null = null
   /** 缓存属于哪个工作区。换会话时它变，缓存随之作废。 */
   let cacheCwd: string | null = null
+  let cacheSession: string | undefined
   /**
    * `cacheCwd` 是**信号**给的（命令 / 事件），还是冷启动时按 `list()[0]` 猜的。
    *
@@ -548,9 +558,10 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
   const CACHE_TTL_MS = 5_000
 
   /** 换工作区即作废缓存；同一工作区不动（数据还有效，重读只会让画面闪一下）。 */
-  const setCwd = (cwd: string): void => {
-    if (cacheCwd === cwd) return
+  const setCwd = (cwd: string, sessionId?: string): void => {
+    if (cacheCwd === cwd && cacheSession === sessionId) return
     cacheCwd = cwd
+    cacheSession = sessionId
     cache = null
     refreshedAt = 0
     // 在飞的那一轮属于旧工作区，回来时不许写回。
@@ -567,16 +578,19 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
     const epoch = cacheEpoch
     try {
       // 命令校准过的工作区优先；没校准过（冷启动）才退回活跃 agent。
-      const cwd = cacheCwd ?? cwdFromAgent(activeAgentOf(spec.ctx))
+      const active = cacheCwd === null ? activeAgentOf(spec.ctx) : undefined
+      const cwd = cacheCwd ?? cwdFromAgent(active)
+      const sessionId = cacheSession ?? sessionIdOf(active)
       diagnose(`trees refresh cwd=${String(cwd)}`)
       if (cwd === null) return
       // 一开始读就把归属定下来：并发到达的 agent 事件据此判断「缓存已有主」。
       cacheCwd = cwd
+      cacheSession = sessionId
       const next = new Map<BindDomainId, BindView>()
       for (const domain of spec.domains) {
         if (!spec.enabled(domain.id)) continue
         try {
-          next.set(domain.id, await domain.view(cwd))
+          next.set(domain.id, await domain.view(cwd, sessionId))
         } catch {
           // 一个域读不到不影响其余域。
         }
@@ -602,13 +616,13 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
    *
    * 同一工作区只让下一次检索重读一次：命令执行本身可能只是在看清单，不该打断画面。
    */
-  const calibrate = (cwd: string): void => {
+  const calibrate = (cwd: string, sessionId?: string): void => {
     cwdConfirmed = true
-    if (cacheCwd === cwd && cache !== null) {
+    if (cacheCwd === cwd && cacheSession === sessionId && cache !== null) {
       refreshedAt = 0
       return
     }
-    setCwd(cwd)
+    setCwd(cwd, sessionId)
     void refresh()
   }
 
@@ -618,9 +632,9 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
    * 缓存还不是这个工作区的（多会话、冷启动）就只能重读：宁可这一帧旧，也不把别人的
    * 工作区数据塞进来。
    */
-  const patch = (cwd: string, id: BindDomainId, view: BindView): void => {
-    if (cacheCwd !== cwd || cache === null) {
-      setCwd(cwd)
+  const patch = (cwd: string, id: BindDomainId, view: BindView, sessionId?: string): void => {
+    if (cacheCwd !== cwd || cacheSession !== sessionId) return
+    if (cache === null) {
       void refresh()
       return
     }
@@ -636,7 +650,7 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
     const sessionId = asRecord(event)?.['sessionId']
     if (typeof sessionId !== 'string' || sessionId === '') return
     const cwd = cwdFromAgent(agentById(spec.ctx, sessionId))
-    if (cwd !== null) calibrate(cwd)
+    if (cwd !== null) calibrate(cwd, sessionId)
   }
 
   /**
@@ -652,8 +666,9 @@ export function registerCommandTrees(spec: SpaceCommandSpec): CommandTreesHandle
    */
   const agentCreated = (event: unknown): void => {
     if (cwdConfirmed) return
-    const cwd = cwdFromAgent(asRecord(event)?.['agent'])
-    if (cwd !== null) calibrate(cwd)
+    const agent = asRecord(event)?.['agent']
+    const cwd = cwdFromAgent(agent)
+    if (cwd !== null) calibrate(cwd, sessionIdOf(agent))
   }
 
   const children = (path: readonly string[]): readonly CompletionNode[] => {

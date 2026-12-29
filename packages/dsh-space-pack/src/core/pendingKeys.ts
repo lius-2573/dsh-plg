@@ -26,8 +26,8 @@ export const PENDING_KEY_RULES: Readonly<Record<string, Rule>> = {
   packRow: (command) => `packRow:${text(command['packId'])}:${text(command['rowKey'])}`,
   renamePack: (command) => `renamePack:${text(command['packId'])}`,
   renameGroup: (command) => `renameGroup:${text(command['groupId'])}`,
-  // bind 用 cwd 的原值：归一化发生在落盘时，队列只按用户点的那个目录去重。
-  bind: (command) => `bind:${text(command['cwd'])}`,
+  // ID 大小写敏感，不使用目录的归一化规则。
+  bind: (command) => command['workspaceId'] ? `bind-id:${text(command['workspaceId'])}` : `bind:${text(command['cwd'])}`,
   // assign 的键在三个包里分别叫 name 与 rowKey，取到哪个用哪个。
   assign: (command) => `assign:${text(command['name'] ?? command['rowKey'])}`,
   // model-pack 的命令与其他四包不同：整张 pack、会话路由、档位。
